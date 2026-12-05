@@ -777,11 +777,11 @@ int RunHeadlessImpl(const std::vector<std::wstring>& args) {
     }
 
     // ---- 5. 参数组合校验 ----
-    if (options.duplicateAction != copy::DuplicateAction::Skip) {
-        // D1/D37：M2-A 的引擎只实现 Skip 冲突策略（交接文档 §6.4）
-        std::wstring message = L"ERROR M2-A 只支持 duplicateAction=0（Skip），当前值为 ";
+    if (static_cast<int>(options.duplicateAction) < 0 ||
+        static_cast<int>(options.duplicateAction) > 3) {
+        // 4 种策略都实现了（M2-B）；越界值仍要拦，避免静默当成 Skip
+        std::wstring message = L"ERROR duplicateAction 取值非法：";
         message += IntToWString(static_cast<long long>(options.duplicateAction));
-        message += L"（Overwrite/KeepBoth/ReplaceWithNewer 尚未实现）";
         WriteStderrLine(message);
         return kExitUsage;
     }
@@ -790,10 +790,8 @@ int RunHeadlessImpl(const std::vector<std::wstring>& args) {
         WriteStderrLine(L"ERROR --dry-run 与 --cancel-after 不能同时使用（dry-run 不落盘，取消无意义）");
         return kExitUsage;
     }
-    if (options.enableSpeedLimit) {
-        // 真实配置可能带限速：只警告、继续跑，不能 exit 2（任务 A 节）
-        WriteStderrLine(L"WARN 限速尚未实现（M2-C），本次全速复制");
-    }
+    // 限速已实现（M2-C）：引擎每文件判一次 SpeedLimitActive（§17.23），
+    // 插入时间由本文件在开跑前 RecordDriveInsertion 记录（§17.49），不需要额外提示。
 
     // ---- 6. 源盘归一化 ----
     std::wstring driveDisplay;

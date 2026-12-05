@@ -1960,7 +1960,9 @@ void TestCopyEngine(const std::wstring& root) {
     }
     CHECK(!path::DirectoryExists(dryDst)); // 连目标根都不建
 
-    // ---- 5) 目标已存在：duplicate-skip，total 不变（§17.46）----
+    // ---- 5) 目标已存在且内容相同：**content-identical**（在冲突策略之前，§17.36）----
+    // 注意：这里不能断言 duplicate-skip —— 内容去重先于 duplicateAction，
+    // 上一步刚把这 3 个字节按源复制过去（D8 还写回了 mtime），所以必然是内容相同。
     Recorder duplicate;
     const copy::CopyCallbacks duplicateCallbacks = BuildCallbacks(duplicate);
     const copy::EngineStats duplicateStats =
@@ -1974,10 +1976,24 @@ void TestCopyEngine(const std::wstring& root) {
     const copy::FileReport* duplicateA = FindReport(duplicate.files, L"a.txt");
     CHECK(duplicateA != nullptr);
     if (duplicateA != nullptr) {
-        CHECK_TEXT(duplicateA->reason, L"duplicate-skip");
+        CHECK_TEXT(duplicateA->reason, L"content-identical");
         CHECK(duplicateA->dstExists);
         CHECK_INT(duplicateA->dstBytes, 3);
         CHECK_INT(duplicateA->dstFt, sourceA.lastWriteFt);
+    }
+
+    // ---- 5b) 目标存在但内容不同：才轮到 duplicate-skip（§17.46）----
+    CHECK(WriteBytes(path::Combine(basicDst, L"a.txt"), "XYZ")); // 3 字节但内容不同
+    Recorder different;
+    const copy::CopyCallbacks differentCallbacks = BuildCallbacks(different);
+    const copy::EngineStats differentStats =
+        copy::RunCopyEngine(basicParams, basicOptions, differentCallbacks);
+    CHECK_INT(differentStats.total, 0);
+    const copy::FileReport* differentA = FindReport(different.files, L"a.txt");
+    CHECK(differentA != nullptr);
+    if (differentA != nullptr) {
+        CHECK_TEXT(differentA->reason, L"duplicate-skip");
+        CHECK_INT(differentA->dstBytes, 3);
     }
 
     // ---- 6) D37：*.doc 经 8.3 短名也匹配 a.docx → 并集去重后只处理一次 ----

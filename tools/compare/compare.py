@@ -601,10 +601,21 @@ def enumerate_source_files(src_root):
     return files, reparse_dirs, errors
 
 
+# 目标目录里的「引擎辅产物」：不属于源树映射的文件，不参与规则 14 的清单比对。
+#   · 目录树 txt（§17.8）：只有引擎在 CopyDriveAsync 里生成，harness 直接调
+#     CopyDirectoryAsync 不会产生它 —— 两侧天然不对等，若不排除会必假失败。
+SIDECAR_PATTERNS = ("_目录树_",)
+
+
+def _is_sidecar(name):
+    return any(pattern in name for pattern in SIDECAR_PATTERNS)
+
+
 def list_target_files(root):
     """规则 14：递归枚举目标目录 → {相对路径: 字节数}。
 
     目标目录不存在时返回空映射 + 一条 error 文本（由调用方决定如何断言）。
+    引擎辅产物（见 SIDECAR_PATTERNS）被排除。
     """
     listing = {}
     errors = []
@@ -620,6 +631,8 @@ def list_target_files(root):
             errors.append("无法枚举目标目录 %s：%s" % (abs_dir, exc))
             continue
         for entry in entries:
+            if _is_sidecar(entry.name):
+                continue  # 目录树 txt 等引擎辅产物不参与清单比对
             relative = entry.name if not rel_dir else rel_dir + "/" + entry.name
             try:
                 if entry.is_dir(follow_symlinks=False):

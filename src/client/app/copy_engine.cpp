@@ -18,6 +18,8 @@
 
 #include <windows.h>
 
+#include <algorithm>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <string>
@@ -25,6 +27,7 @@
 #include <vector>
 
 #include "file_filter.h"
+#include "name_util.h"
 #include "path_util.h"
 #include "settings.h"
 #include "volume.h"
@@ -81,6 +84,78 @@ FILETIME MakeFileTime(long long value) {
 
 // §17.6 的简化：C# 只对 IOException / UnauthorizedAccessException 重试，
 // 这里映射成「共享冲突 / 锁冲突 / 拒绝访问」三类 Win32 错误。
+bool ContainsNoCase(const std::wstring& haystack, const std::wstring& needle) {
+    if (needle.empty() || haystack.size() < needle.size()) {
+        return false;
+    }
+    const int needleLength = static_cast<int>(needle.size());
+    for (size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+        if (CompareStringOrdinal(haystack.c_str() + i, needleLength, needle.c_str(), needleLength,
+                                 TRUE) == CSTR_EQUAL) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// 目录树 txt 的换行：C# 用 CRLF（§17.8）
+constexpr const wchar_t* kCrLf = L"\r\n";
+
+// 逐块比较两个文件内容（C# 用 SHA256 比哈希；逐字节等价、更快、无加密依赖）
+bool SameFileContent(const std::wstring& left, const std::wstring& right, long long leftSize) {
+    if (leftSize < 0) {
+        return false;
+    }
+    util::HandleGuard a(CreateFileW(path::ToExtended(left).c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                    nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+    util::HandleGuard b(CreateFileW(path::ToExtended(right).c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                    nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+    if (!a || !b) {
+        return false;
+    }
+    constexpr DWORD kChunk = 65536;
+    std::vector<char> bufferA(kChunk);
+    std::vector<char> bufferB(kChunk);
+    long long remaining = leftSize;
+    while (remaining > 0) {
+        const DWORD want =
+            static_cast<DWORD>((std::min)(remaining, static_cast<long long>(kChunk)));
+        DWORD gotA = 0;
+        DWORD gotB = 0;
+        if (!ReadFile(a.get(), bufferA.data(), want, &gotA, nullptr) || gotA != want) {
+            return false;
+        }
+        if (!ReadFile(b.get(), bufferB.data(), want, &gotB, nullptr) || gotB != want) {
+            return false;
+        }
+        if (std::memcmp(bufferA.data(), bufferB.data(), want) != 0) {
+            return false;
+        }
+        remaining -= static_cast<long long>(want);
+    }
+    // 大小已先比过；再确认目标没有多出的尾巴（防止比较期间被改写）
+    char extra = 0;
+    DWORD got = 0;
+    return !(ReadFile(b.get(), &extra, 1, &got, nullptr) && got > 0);
+}
+
+// KeepBoth 的候选名：stem (n)ext，n 从 1 开始（C# 的 name (1).ext）
+std::wstring UniqueTargetPath(const std::wstring& directory, const std::wstring& fileName) {
+    const size_t dot = fileName.find_last_of(L'.');
+    const std::wstring stem = dot == std::wstring::npos ? fileName : fileName.substr(0, dot);
+    const std::wstring extension =
+        dot == std::wstring::npos ? std::wstring() : fileName.substr(dot);
+    for (int counter = 1; counter <= 9999; ++counter) {
+        const std::wstring candidate =
+            stem + L" (" + std::to_wstring(counter) + L")" + extension;
+        const std::wstring full = path::Combine(directory, candidate);
+        if (!path::FileExists(full)) {
+            return full;
+        }
+    }
+    return path::Combine(directory, fileName);
+}
+
 bool IsTransientError(DWORD error) {
     return error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION ||
            error == ERROR_ACCESS_DENIED;
@@ -274,6 +349,219 @@ struct Engine {
                        targetPath, L"已取消");
     }
 
+    // ---- 限速（§17.14 / §17.21 / §17.23 / §17.31）----
+    // 每个文件判一次（不在重试循环里重判）；表里没该盘 = 不限速
+    // （D31：反向复制源是本地盘，不在插入表里，所以永不限速）
+    bool SpeedLimitActive() const {
+        if (!options_.enableSpeedLimit) {
+            return false;
+        }
+        const std::wstring driveId = volume::GetDriveId(volume::VolumeRootOf(sourceRoot_));
+        if (driveId.empty()) {
+            return false;
+        }
+        const std::lock_guard<std::mutex> guard(DriveInsertionMutex());
+        const auto& table = DriveInsertionTable();
+        const auto it = table.find(driveId);
+        if (it == table.end()) {
+            return false;
+        }
+        const unsigned long long elapsedMs = GetTickCount64() - it->second;
+        // 严格小于：SpeedLimitMinutes = 0 → 恒 false（§17.23）
+        return elapsedMs < static_cast<unsigned long long>(options_.speedLimitMinutes) * 60000ULL;
+    }
+
+    enum class ThrottledResult { Ok, Cancelled, Failed };
+
+    // 限速复制：手动读写 + 1s 固定窗口（无令牌桶）；重试会重新进入本函数，窗口自然重置
+    // （§17.21：C# 每个 attempt 都 new 一个 ThrottledStream）
+    ThrottledResult CopyThrottledFile(const std::wstring& source, const std::wstring& target,
+                                      long long total, DWORD& error) {
+        util::HandleGuard srcHandle(
+            CreateFileW(path::ToExtended(source).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                        OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+        if (!srcHandle) {
+            error = GetLastError();
+            return ThrottledResult::Failed;
+        }
+        util::HandleGuard dstHandle(
+            CreateFileW(path::ToExtended(target).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                        FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (!dstHandle) {
+            error = GetLastError();
+            return ThrottledResult::Failed;
+        }
+
+        const int rate = options_.speedLimitBytesPerSecond > 0 ? options_.speedLimitBytesPerSecond : 1;
+        // 单次读 = min(缓冲区, 限速值)（§17.21 的更正：不是固定 4KB）
+        const DWORD bufferSize = static_cast<DWORD>((std::min)(4096, rate));
+        std::vector<char> buffer(bufferSize);
+        unsigned long long windowStart = 0; // 0 = 还没开始；第一次读才起算（§17.22）
+        long long bytesInWindow = 0;
+        long long transferred = 0;
+
+        for (;;) {
+            if (CancelDue()) {
+                error = ERROR_REQUEST_ABORTED;
+                return ThrottledResult::Cancelled;
+            }
+            const unsigned long long now = GetTickCount64();
+            if (windowStart == 0) {
+                windowStart = now;
+            } else {
+                const unsigned long long elapsed = now - windowStart;
+                if (elapsed >= 1000) {
+                    windowStart = now;
+                    bytesInWindow = 0;
+                } else if (bytesInWindow >= rate) {
+                    // 超配额 → 先睡到窗口结束，再执行本次读（§17.14 ②）
+                    if (!WaitInterruptible(1000 - elapsed)) {
+                        error = ERROR_REQUEST_ABORTED;
+                        return ThrottledResult::Cancelled;
+                    }
+                    windowStart = GetTickCount64();
+                    bytesInWindow = 0;
+                }
+            }
+
+            DWORD got = 0;
+            if (!ReadFile(srcHandle.get(), buffer.data(), bufferSize, &got, nullptr)) {
+                error = GetLastError();
+                return ThrottledResult::Failed;
+            }
+            if (got == 0) {
+                break; // EOF
+            }
+            DWORD written = 0;
+            if (!WriteFile(dstHandle.get(), buffer.data(), got, &written, nullptr) || written != got) {
+                error = GetLastError();
+                if (error == ERROR_SUCCESS) {
+                    error = ERROR_WRITE_FAULT;
+                }
+                return ThrottledResult::Failed;
+            }
+            bytesInWindow += static_cast<long long>(got);
+            transferred += static_cast<long long>(got);
+            if (callbacks_.onProgress) {
+                callbacks_.onProgress(currentRelativePath_, transferred, total);
+            }
+        }
+        return ThrottledResult::Ok;
+    }
+
+    // ---- 目录树 txt（§17.8）----
+    void AppendTreeLines(std::wstring& out, const std::wstring& dirFull, int level) const {
+        if (level > options_.maxDirectoryDepth) {
+            return; // 注意：这里**不**判 LimitDirectoryDepth（§17.24 的 D35）
+        }
+        const std::wstring indent(static_cast<size_t>(level) * 2, L' ');
+        std::wstring dirName = path::FileName(dirFull);
+        if (dirName.empty()) {
+            dirName = dirFull;
+        }
+        out += indent + L"├── " + dirName + L"/" + kCrLf;
+
+        // 关键词过滤在**打印之后**判：被过滤目录出现在树里、子项不出现（§17.8）
+        if (options_.filterByFolderName && !options_.folderNameKeywords.empty()) {
+            bool matched = false;
+            for (const std::wstring& keyword : options_.folderNameKeywords) {
+                if (ContainsNoCase(dirName, keyword)) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                return;
+            }
+        }
+
+        for (const std::wstring& name : CollectSubdirectories(dirFull)) {
+            if (IsSystemDirectory(name)) {
+                continue;
+            }
+            AppendTreeLines(out, path::Combine(dirFull, name), level + 1);
+        }
+        for (const std::wstring& name : CollectMatchesForPattern(dirFull, L"*.*")) {
+            if (IsSystemFile(name)) {
+                continue;
+            }
+            volume::FileStat stat{};
+            if (!volume::StatFile(path::Combine(dirFull, name), stat) || !stat.exists) {
+                continue;
+            }
+            wchar_t sizeText[32]{};
+            swprintf_s(sizeText, L"%.1f", static_cast<double>(stat.size) / 1024.0);
+            out += indent + L"│   ├── " + name + L" (" + sizeText + L" KB)" + kCrLf;
+        }
+    }
+
+    void GenerateDirectoryTree() {
+        const std::wstring volumeRoot = volume::VolumeRootOf(sourceRoot_);
+        std::wstring label =
+            volumeRoot.empty() ? std::wstring() : volume::GetVolumeLabel(volumeRoot);
+        if (label.empty()) {
+            label = volumeRoot.empty() ? path::FileName(sourceRoot_)
+                                       : volume::DriveLetterOf(volumeRoot);
+        }
+
+        SYSTEMTIME localTime{};
+        GetLocalTime(&localTime);
+        const std::wstring fileName = BuildDirectoryTreeFileName(label, localTime);
+        if (!settings::EnsureDirectory(params_.targetRoot)) {
+            Log(L"生成目录树失败: 无法创建目标目录 " + params_.targetRoot, true);
+            return;
+        }
+        const std::wstring treePath = path::Combine(params_.targetRoot, fileName);
+
+        ULARGE_INTEGER totalBytes{};
+        ULARGE_INTEGER freeBytes{};
+        if (!volumeRoot.empty()) {
+            (void)GetDiskFreeSpaceExW(volumeRoot.c_str(), nullptr, &totalBytes, &freeBytes);
+        }
+
+        wchar_t head[256]{};
+        swprintf_s(head, L"%04u-%02u-%02u %02u:%02u:%02u", static_cast<unsigned>(localTime.wYear),
+                   static_cast<unsigned>(localTime.wMonth), static_cast<unsigned>(localTime.wDay),
+                   static_cast<unsigned>(localTime.wHour), static_cast<unsigned>(localTime.wMinute),
+                   static_cast<unsigned>(localTime.wSecond));
+
+        std::wstring text = L"U盘目录树 - " + std::wstring(head) + kCrLf;
+        text += L"驱动器: " + (volumeRoot.empty() ? sourceRoot_ : volumeRoot) + kCrLf;
+        text += L"卷标: " + (label.empty() ? std::wstring(L"无") : label) + kCrLf;
+        {
+            wchar_t line[64]{};
+            swprintf_s(line, L"%.2f",
+                       static_cast<double>(totalBytes.QuadPart) / (1024.0 * 1024.0 * 1024.0));
+            text += L"总空间: " + std::wstring(line) + L" GB" + kCrLf;
+            swprintf_s(line, L"%.2f",
+                       static_cast<double>(freeBytes.QuadPart) / (1024.0 * 1024.0 * 1024.0));
+            text += L"可用空间: " + std::wstring(line) + L" GB" + kCrLf;
+        }
+        text += L"目录深度限制: " +
+                (options_.limitDirectoryDepth ? std::to_wstring(options_.maxDirectoryDepth)
+                                              : std::wstring(L"无限制")) +
+                kCrLf;
+        text += std::wstring(kCrLf) + L"目录结构:" + kCrLf + kCrLf;
+        AppendTreeLines(text, sourceRoot_, 0);
+
+        const std::string utf8 = util::ToUtf8(text);
+        util::HandleGuard file(CreateFileW(path::ToExtended(treePath).c_str(), GENERIC_WRITE, 0,
+                                          nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (!file) {
+            Log(L"生成目录树失败: " + treePath + L" | 错误：" + util::Win32Message(GetLastError()),
+                true);
+            return;
+        }
+        const unsigned char bom[3] = {0xEF, 0xBB, 0xBF}; // UTF-8 BOM（§17.8）
+        DWORD written = 0;
+        (void)WriteFile(file.get(), bom, 3, &written, nullptr);
+        if (!utf8.empty()) {
+            (void)WriteFile(file.get(), utf8.data(), static_cast<DWORD>(utf8.size()), &written,
+                            nullptr);
+        }
+        Log(L"已生成目录树文件: " + treePath, true);
+    }
+
     // ---- 单个文件（C# CopySingleFileAsync 的等价物）----
     void ProcessFile(const std::wstring& fullSource, const std::wstring& fileName,
                      const std::wstring& relativeDir, const volume::FileStat& sourceStat) {
@@ -293,27 +581,64 @@ struct Engine {
             return;
         }
 
-        // ② 冲突策略：M2-A 只支持 Skip；目标已存在即 duplicate-skip（不计数，§17.46）
+        // ② 目标已存在：**先**内容去重（C# 在冲突策略之前，§17.36），再按策略处理
+        std::wstring destinationPath = targetPath;
         bool targetExists = false;
         long long targetBytes = 0;
         long long targetFt = 0;
-        ReadTargetState(targetPath, targetExists, targetBytes, targetFt);
-        (void)targetBytes;
-        (void)targetFt;
-        if (targetExists) {
-            LogSkipReason(reason::kDuplicateSkip, fullSource);
-            counters_.Skip(relativePath, reason::kDuplicateSkip);
-            EmitFileReport(relativePath, DecisionKind::Skip, reason::kDuplicateSkip, sourceStat,
-                           targetPath, std::wstring());
+        ReadTargetState(destinationPath, targetExists, targetBytes, targetFt);
+
+        if (targetExists && options_.compareContent && targetBytes == sourceStat.size &&
+            SameFileContent(fullSource, destinationPath, sourceStat.size)) {
+            Log(L"目标文件内容相同，跳过：" + fullSource, false);
+            counters_.Skip(relativePath, reason::kContentIdentical);
+            EmitFileReport(relativePath, DecisionKind::Skip, reason::kContentIdentical, sourceStat,
+                           destinationPath, std::wstring());
             return;
         }
 
+        if (targetExists) {
+            switch (options_.duplicateAction) {
+            case DuplicateAction::Skip:
+                LogSkipReason(reason::kDuplicateSkip, fullSource);
+                counters_.Skip(relativePath, reason::kDuplicateSkip);
+                EmitFileReport(relativePath, DecisionKind::Skip, reason::kDuplicateSkip, sourceStat,
+                               destinationPath, std::wstring());
+                return;
+            case DuplicateAction::Overwrite:
+                (void)DeleteFileW(path::ToExtended(destinationPath).c_str());
+                targetExists = false;
+                break;
+            case DuplicateAction::ReplaceWithNewer:
+                // 源 <= 目标 → 跳过（C# `file.LastWriteTimeUtc <= remoteLastWrite`）
+                if (sourceStat.lastWriteFt <= targetFt) {
+                    Log(L"远程文件版本较新或相同，跳过：" + fullSource, false);
+                    counters_.Skip(relativePath, reason::kDestNewer);
+                    EmitFileReport(relativePath, DecisionKind::Skip, reason::kDestNewer,
+                                   sourceStat, destinationPath, std::wstring());
+                    return;
+                }
+                (void)DeleteFileW(path::ToExtended(destinationPath).c_str());
+                targetExists = false;
+                break;
+            case DuplicateAction::KeepBoth:
+                destinationPath = UniqueTargetPath(targetDir, fileName);
+                targetExists = false;
+                break;
+            }
+        }
+        (void)targetBytes;
+
+        // KeepBoth 时目标名变了，日志里显示真实落点名（C# 也是打印新的 relativeFilePath）
+        const std::wstring destinationRelative = JoinRelative(relativeDir,
+                                                               path::FileName(destinationPath));
+
         // ③ dry-run：只判定不落盘，dst* 保持运行前状态（§17.41）
         if (params_.dryRun) {
-            Log(L"成功复制：" + fullSource + L" -> " + relativePath, false);
+            Log(L"成功复制：" + fullSource + L" -> " + destinationRelative, false);
             counters_.Copy(relativePath);
-            EmitFileReport(relativePath, DecisionKind::Copy, reason::kNone, sourceStat, targetPath,
-                           std::wstring());
+            EmitFileReport(relativePath, DecisionKind::Copy, reason::kNone, sourceStat,
+                           destinationPath, std::wstring());
             return;
         }
 
@@ -323,57 +648,73 @@ struct Engine {
             Log(L"复制失败：" + fullSource + L" | 错误：" + message, true);
             counters_.Fail(relativePath, reason::kCopyError);
             EmitFileReport(relativePath, DecisionKind::Fail, reason::kCopyError, sourceStat,
-                           targetPath, message);
+                           destinationPath, message);
             return;
         }
 
+        // ⑤ 限速判定：每文件一次（重试不重判，§17.23）
+        const bool limitSpeed = SpeedLimitActive();
         const std::wstring longSource = path::ToExtended(fullSource);
-        const std::wstring longTarget = path::ToExtended(targetPath);
+        const std::wstring longTarget = path::ToExtended(destinationPath);
         currentRelativePath_ = relativePath; // 进度回调用
 
         const int maxRetries = 3;
         DWORD lastError = ERROR_SUCCESS;
         for (int attempt = 0; attempt <= maxRetries; ++attempt) {
             cancelPending_ = false;
-            const BOOL copied =
-                CopyFileExW(longSource.c_str(), longTarget.c_str(), &Engine::ProgressThunk, this,
-                            nullptr, 0);
-            if (copied != FALSE) {
-                SetSourceLastWrite(targetPath, sourceStat.lastWriteFt);
-                Log(L"成功复制：" + fullSource + L" -> " + relativePath, false);
+            bool ok = false;
+            if (limitSpeed) {
+                const ThrottledResult result =
+                    CopyThrottledFile(fullSource, destinationPath, sourceStat.size, lastError);
+                if (result == ThrottledResult::Cancelled) {
+                    ReportCancelled(fullSource, relativePath, sourceStat, destinationPath);
+                    return;
+                }
+                ok = result == ThrottledResult::Ok;
+            } else {
+                ok = CopyFileExW(longSource.c_str(), longTarget.c_str(), &Engine::ProgressThunk,
+                                 this, nullptr, 0) != FALSE;
+                if (!ok) {
+                    lastError = GetLastError();
+                }
+            }
+
+            if (ok) {
+                // D8：写回源 mtime（C# 不写，这是有意偏离）
+                SetSourceLastWrite(destinationPath, sourceStat.lastWriteFt);
+                Log(L"成功复制：" + fullSource + L" -> " + destinationRelative, false);
                 counters_.Copy(relativePath);
                 EmitFileReport(relativePath, DecisionKind::Copy, reason::kNone, sourceStat,
-                               targetPath, std::wstring());
+                               destinationPath, std::wstring());
                 return;
             }
 
-            lastError = GetLastError();
-            if (cancelPending_ || lastError == ERROR_REQUEST_ABORTED) {
-                ReportCancelled(fullSource, relativePath, sourceStat, targetPath);
+            if (!limitSpeed && (cancelPending_ || lastError == ERROR_REQUEST_ABORTED)) {
+                ReportCancelled(fullSource, relativePath, sourceStat, destinationPath);
                 return;
             }
             if (attempt >= maxRetries || !IsTransientError(lastError)) {
                 break;
             }
 
-            // C# 的退避是 1s×attempt（1s、2s、3s），等待必须可被取消
+            // C# 的退避是 1s×attempt（1s、2s、3s），等待必须可被取消（§17.6）
             const int retry = attempt + 1;
             Log(L"复制失败（将重试 " + std::to_wstring(retry) + L"/" +
                     std::to_wstring(maxRetries) + L"）：" + fullSource + L" | 错误：" +
                     util::Win32Message(lastError),
                 true);
             if (!WaitInterruptible(static_cast<unsigned long long>(retry) * 1000ULL)) {
-                ReportCancelled(fullSource, relativePath, sourceStat, targetPath);
+                ReportCancelled(fullSource, relativePath, sourceStat, destinationPath);
                 return;
             }
         }
 
-        // ⑤ 重试耗尽 / 不可重试：残留文件保留不删（§17.4）
+        // ⑥ 重试耗尽 / 不可重试：残留文件保留不删（§17.4）
         const std::wstring message = util::Win32Message(lastError);
         Log(L"复制失败：" + fullSource + L" | 错误：" + message, true);
         counters_.Fail(relativePath, reason::kCopyError);
-        EmitFileReport(relativePath, DecisionKind::Fail, reason::kCopyError, sourceStat, targetPath,
-                       message);
+        EmitFileReport(relativePath, DecisionKind::Fail, reason::kCopyError, sourceStat,
+                       destinationPath, message);
     }
 
     // ---- 目录遍历（先文件、再子目录；返回 false 表示已被取消）----
@@ -515,7 +856,12 @@ EngineStats Engine::Run() {
             GetTickCount64() + static_cast<unsigned long long>(params_.cancelAfterMs);
     }
 
-    // ③ 遍历（先文件、再子目录）
+    // ③ 目录树：复制**之前**独立扫描生成（§17.8 / §17.38）；dry-run 不落盘
+    if (options_.createDirectoryTree && !params_.dryRun) {
+        GenerateDirectoryTree();
+    }
+
+    // ④ 遍历（先文件、再子目录）
     WalkDirectory(sourceRoot_, std::wstring(), 0);
 
     // ④ 最后做一次独立扫描统计源树文件总数（summary.sourceFiles）

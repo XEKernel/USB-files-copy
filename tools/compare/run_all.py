@@ -228,16 +228,19 @@ def summary_of(info):
     return {}
 
 
-def target_listing(root):
+def target_listing(root, skip=None):
     """递归枚举目标目录里的文件：{相对路径(/分隔): 字节数}。
 
     这是 §17.47 / §6.5 要求的「决策流一致 ≠ 磁盘状态一致」断言的数据来源。
+    skip：可选的文件名过滤器（例如排除目录树 txt，它只在 C++ 侧生成）。
     """
     listing = {}
     if not os.path.isdir(root):
         return listing
     for dirpath, _dirnames, filenames in os.walk(root):
         for name in filenames:
+            if skip is not None and skip(name):
+                continue
             full = os.path.join(dirpath, name)
             relative = os.path.relpath(full, root).replace(os.sep, "/")
             listing[relative] = os.path.getsize(full)
@@ -409,9 +412,151 @@ def scenario_m2a_basic(ctx):
     return checks.failures
 
 
+# ---------------------------------------------------------------------------
+# M2-B/C 通用场景：C# harness + C++ headless + compare.py + 目标清单断言
+# ---------------------------------------------------------------------------
+
+def _is_tree_file(name):
+    return "_目录树_" in name
+
+
+def scenario_generic(ctx, name):
+    """一个通用场景：跑两侧 + compare + 目标目录清单 + 每文件决策断言。
+
+    夹具的期望值全部来自 fixtures（dstListing / files）；本函数不重复写业务期望。
+    """
+    checks = Checks(name)
+    info = fixtures.BUILDERS[name](_scenario_work(ctx, name))
+    expected = info["expected"]
+    print("\n--- 场景 %s（%s）---" % (name, info.get("spec", "")))
+
+    if not info.get("preseeded"):
+        fixtures.reset_dir(info["dst_cs"])
+        fixtures.reset_dir(info["dst_cpp"])
+
+    cs_proc, cs_elapsed, cs_error = run_harness(ctx["harness"], info, info["cs_jsonl"],
+                                                ctx["timeout"])
+    if cs_error or cs_proc is None:
+        checks.check(False, "C# harness 运行完成", cs_error or "进程没有启动")
+        return checks.failures
+    checks.eq(cs_proc.returncode, expected["harnessExitCode"], "C# harness 退出码 == 0")
+
+    cpp_proc, cpp_elapsed, cpp_error = run_cpp(ctx["cpp"], info, info["cpp_jsonl"],
+                                               ctx["timeout"])
+    if cpp_error or cpp_proc is None:
+        checks.check(False, "C++ headless 运行完成", cpp_error or "进程没有启动")
+        print_process_output("C++ headless", cpp_proc)
+        return checks.failures
+    checks.eq(cpp_proc.returncode, expected["cppExitCode"], "C++ 退出码符合期望")
+
+    # compare.py：两侧逐字段一致
+    if os.path.isfile(info["cs_jsonl"]) and os.path.isfile(info["cpp_jsonl"]):
+        compare_proc, _elapsed, compare_error = run_compare(ctx["compare"], info, ctx["timeout"])
+        if compare_error or compare_proc is None:
+            checks.check(False, "compare.py 运行完成", compare_error or "进程没有启动")
+        else:
+            if compare_proc.returncode != 0:
+                print_process_output("compare.py", compare_proc)
+            checks.eq(compare_proc.returncode, 0, "compare.py 退出码 == 0")
+    else:
+        checks.check(False, "两侧 JSONL 都已生成", "缺少输入文件")
+
+    # 目标目录清单：两侧都必须等于期望（目录树文件只在 C++ 侧，单独断言）
+    if "dstListing" in expected:
+        checks.eq(target_listing(info["dst_cs"], skip=_is_tree_file),
+                  expected["dstListing"], "C# 目标目录清单与期望一致")
+        checks.eq(target_listing(info["dst_cpp"], skip=_is_tree_file),
+                  expected["dstListing"], "C++ 目标目录清单与期望一致")
+
+    # 每文件决策（两侧都断言）
+    cs_info = check_jsonl(checks, "C#", info["cs_jsonl"])
+    cpp_info = check_jsonl(checks, "C++", info["cpp_jsonl"])
+    files_cs = files_of(cs_info)
+    files_cpp = files_of(cpp_info)
+    for side, files in (("C#", files_cs), ("C++", files_cpp)):
+        for file_name, want in expected.get("files", {}).items():
+            row = files.get(file_name)
+            if row is None:
+                checks.check(False, "%s 输出包含 %s 行" % (side, file_name), "缺失")
+                continue
+            checks.eq(row.get("action"), want["action"],
+                      "%s %s action == %s" % (side, file_name, want["action"]))
+            checks.eq(row.get("skipReason"), want["skipReason"],
+                      "%s %s skipReason == %r" % (side, file_name, want["skipReason"]))
+
+    # 目录树（C++ 专有）
+    if expected.get("treeRequired"):
+        trees = [n for n in os.listdir(info["dst_cpp"]) if _is_tree_file(n)]
+        checks.eq(len(trees), 1, "C++ 目标根生成了 1 个目录树 txt")
+        if trees:
+            tree_path = os.path.join(info["dst_cpp"], trees[0])
+            with open(tree_path, "r", encoding="utf-8-sig", errors="replace") as handle:
+                text = handle.read()
+            checks.check(text.startswith("U盘目录树 - "), "目录树首行是「U盘目录树 - 」")
+            checks.check("目录结构:" in text, "目录树含「目录结构:」标题")
+            checks.check("├── sub/" in text, "目录树包含子目录 sub/")
+            checks.check("│   ├── a.txt (0.0 KB)" in text, "目录树包含 sub 下的文件行")
+    return checks.failures
+
+
+def scenario_cpp_only(ctx, name):
+    """只跑 C++（C# 侧没有对应实现，例如目录树/限速）：断言退出码、清单、耗时。"""
+    checks = Checks(name)
+    info = fixtures.BUILDERS[name](_scenario_work(ctx, name))
+    expected = info["expected"]
+    print("\n--- 场景 %s（%s）---" % (name, info.get("spec", "")))
+    fixtures.reset_dir(info["dst_cpp"])
+
+    cpp_proc, cpp_elapsed, cpp_error = run_cpp(ctx["cpp"], info, info["cpp_jsonl"],
+                                               ctx["timeout"])
+    if cpp_error or cpp_proc is None:
+        checks.check(False, "C++ headless 运行完成", cpp_error or "进程没有启动")
+        print_process_output("C++ headless", cpp_proc)
+        return checks.failures
+    checks.eq(cpp_proc.returncode, expected.get("cppExitCode", 0), "C++ 退出码符合期望")
+    if "dstListing" in expected:
+        checks.eq(target_listing(info["dst_cpp"]), expected["dstListing"],
+                  "C++ 目标目录清单与期望一致")
+    if expected.get("minElapsedSeconds"):
+        checks.check(cpp_elapsed >= expected["minElapsedSeconds"],
+                     "耗时 ≥ %.1fs（限速生效）" % expected["minElapsedSeconds"],
+                     "实际 %.2fs" % cpp_elapsed)
+    return checks.failures
+
+
+def scenario_m2b_keepboth(ctx):
+    return scenario_generic(ctx, "m2b_keepboth")
+
+
+def scenario_m2b_overwrite(ctx):
+    return scenario_generic(ctx, "m2b_overwrite")
+
+
+def scenario_m2b_dedup(ctx):
+    return scenario_generic(ctx, "m2b_dedup")
+
+
+def scenario_m2b_newer(ctx):
+    return scenario_generic(ctx, "m2b_newer")
+
+
+def scenario_m2b_tree(ctx):
+    return scenario_generic(ctx, "m2b_tree")
+
+
+def scenario_m2c_throttle(ctx):
+    return scenario_cpp_only(ctx, "m2c_throttle")
+
+
 # 场景注册表：M2-B/C 追加场景函数后登记到这里（键 == fixtures.BUILDERS 的键）。
 SCENARIOS = {
     "m2a_basic": scenario_m2a_basic,
+    "m2b_keepboth": scenario_m2b_keepboth,
+    "m2b_overwrite": scenario_m2b_overwrite,
+    "m2b_dedup": scenario_m2b_dedup,
+    "m2b_newer": scenario_m2b_newer,
+    "m2b_tree": scenario_m2b_tree,
+    "m2c_throttle": scenario_m2c_throttle,
 }
 
 

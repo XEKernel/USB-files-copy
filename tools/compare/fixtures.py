@@ -59,6 +59,7 @@ import json
 import os
 import shutil
 import sys
+import time
 
 # ---------------------------------------------------------------------------
 # §17.72 最小夹具：3 个文件，覆盖 copy / name-filter / size-limit 三种决策
@@ -241,9 +242,175 @@ def build_m2a(work_dir):
     }
 
 
+# ---------------------------------------------------------------------------
+# M2-B：冲突策略 / 内容去重 / 目录树（4 个确定性夹具）
+# ---------------------------------------------------------------------------
+
+def _make_case(work_dir, name, source_files, options_overrides, target_seed=None,
+               subdirectories=None):
+    """建一个通用夹具：源树 + （可选）目标预置 + options。
+
+    target_seed: {文件名: (内容, mtime_delta 秒)}；两侧目标目录内容相同。
+    """
+    work = _prepare_work_dir(work_dir)
+    src = os.path.join(work, "src")
+    os.makedirs(src)
+    for dir_name in (subdirectories or []):
+        os.makedirs(os.path.join(src, dir_name), exist_ok=True)
+    for relative, payload in source_files.items():
+        write_file(src, relative, payload)
+
+    dst_cs = os.path.join(work, "dst_cs")
+    dst_cpp = os.path.join(work, "dst_cpp")
+    # 预置文件的 mtime 必须**两侧完全相同**：它们不是同一时刻写出来的，
+    # 若各留各的自然时间戳，dst_cs 与 dst_cpp 会差 ~1ms，`dstFt` 跨侧比对必失败
+    # （compare.py 规则 7：skip/copy 场景要比 dst*）。delta 用来造「较新/较旧」。
+    base_time = time.time()
+    for dst in (dst_cs, dst_cpp):
+        os.makedirs(dst, exist_ok=True)
+        for file_name, (payload, delta) in (target_seed or {}).items():
+            write_file(dst, file_name, payload)
+            full = os.path.join(dst, file_name)
+            stamp = base_time + delta
+            os.utime(full, (stamp, stamp))
+
+    options = {
+        "targetDirectory": "",
+        "searchPatterns": ["*.*"],
+        "duplicateAction": 0,
+        "compareContent": True,
+    }
+    options.update(options_overrides)
+    options_path = dump_options(os.path.join(work, "options.json"), options)
+
+    return {
+        "name": name,
+        "spec": name,
+        "work": work,
+        "src": src,
+        "options": options_path,
+        "dst_cs": dst_cs,
+        "dst_cpp": dst_cpp,
+        "cs_jsonl": os.path.join(work, "cs.jsonl"),
+        "cpp_jsonl": os.path.join(work, "cpp.jsonl"),
+        "source_files": len(source_files),
+        "fixture_files": {k: len(v) for k, v in source_files.items()},
+        "options_data": copy.deepcopy(options),
+        "preseeded": bool(target_seed),
+        "expected": {
+            "harnessExitCode": 0,
+            "cppExitCode": options_overrides.get("_expectedExitCode", 0),
+        },
+    }
+
+
+def build_m2b_keepboth(work_dir):
+    """KeepBoth(2) + compareContent=false：目标已有 a.txt → 新文件落到 a (1).txt。"""
+    info = _make_case(
+        work_dir,
+        "m2b_keepboth",
+        {"a.txt": b"new-content"},
+        {"duplicateAction": 2, "compareContent": False, "_expectedExitCode": 0},
+        target_seed={"a.txt": (b"old", 0)},
+    )
+    info["spec"] = "M2-B KeepBoth：目标已存在 a.txt(3B) → 复制成 a (1).txt(11B)"
+    info["expected"]["dstListing"] = {"a (1).txt": 11, "a.txt": 3}
+    info["expected"]["files"] = {"a.txt": {"action": "copy", "skipReason": ""}}
+    return info
+
+
+def build_m2b_overwrite(work_dir):
+    """Overwrite(1) + compareContent=false：目标被覆盖成源内容。"""
+    info = _make_case(
+        work_dir,
+        "m2b_overwrite",
+        {"a.txt": b"new-content"},
+        {"duplicateAction": 1, "compareContent": False, "_expectedExitCode": 0},
+        target_seed={"a.txt": (b"old", 0)},
+    )
+    info["spec"] = "M2-B Overwrite：目标 a.txt 被覆盖为 11B"
+    info["expected"]["dstListing"] = {"a.txt": 11}
+    info["expected"]["files"] = {"a.txt": {"action": "copy", "skipReason": ""}}
+    return info
+
+
+def build_m2b_dedup(work_dir):
+    """compareContent=true + 内容相同：content-identical 跳过（在冲突策略之前）。"""
+    info = _make_case(
+        work_dir,
+        "m2b_dedup",
+        {"a.txt": b"abc"},
+        {"duplicateAction": 0, "compareContent": True, "_expectedExitCode": 0},
+        target_seed={"a.txt": (b"abc", 0)},
+    )
+    info["spec"] = "M2-B 内容去重：目标与源逐字节相同 → content-identical"
+    info["expected"]["dstListing"] = {"a.txt": 3}
+    info["expected"]["files"] = {"a.txt": {"action": "skip", "skipReason": "content-identical"}}
+    return info
+
+
+def build_m2b_newer(work_dir):
+    """ReplaceWithNewer(3)：a.txt 目标较新→dest-newer；b.txt 目标较旧→覆盖复制。"""
+    info = _make_case(
+        work_dir,
+        "m2b_newer",
+        {"a.txt": b"src-a", "b.txt": b"src-b"},
+        {"duplicateAction": 3, "compareContent": False, "_expectedExitCode": 0},
+        target_seed={"a.txt": (b"old-a", 3600), "b.txt": (b"old-b", -3600)},
+    )
+    info["spec"] = "M2-B ReplaceWithNewer：a.txt 目标较新→skip/dest-newer；b.txt→copy"
+    # a.txt 源 5B、目标 5B：跳过 → 目标保持 5B（不是源的 3B，我最初写错了）
+    info["expected"]["dstListing"] = {"a.txt": 5, "b.txt": 5}
+    info["expected"]["files"] = {
+        "a.txt": {"action": "skip", "skipReason": "dest-newer"},
+        "b.txt": {"action": "copy", "skipReason": ""},
+    }
+    return info
+
+
+def build_m2b_tree(work_dir):
+    """目录树 txt：sub/a.txt + root.txt，createDirectoryTree=true（C++ 专有断言）。"""
+    info = _make_case(
+        work_dir,
+        "m2b_tree",
+        {"root.txt": b"root", "sub/a.txt": b"abc"},
+        {"createDirectoryTree": True, "duplicateAction": 0, "compareContent": True},
+    )
+    info["spec"] = "M2-B 目录树：{卷标}_目录树_时间戳.txt 写在目标根，含目录与文件行"
+    info["expected"]["dstListing"] = {"root.txt": 4, "sub/a.txt": 3}
+    info["expected"]["files"] = {
+        "root.txt": {"action": "copy", "skipReason": ""},
+        "sub/a.txt": {"action": "copy", "skipReason": ""},
+    }
+    info["expected"]["treeRequired"] = True
+    return info
+
+
+def build_m2c_throttle(work_dir):
+    """限速：4MB @ 1MB/s，应耗时 ≥3s（C++ 专有断言）。"""
+    info = _make_case(
+        work_dir,
+        "m2c_throttle",
+        {"big.bin": b"\0" * (4 * 1024 * 1024)},
+        {"enableSpeedLimit": True, "speedLimitMinutes": 60,
+         "speedLimitBytesPerSecond": 1024 * 1024, "_expectedExitCode": 0},
+    )
+    info["spec"] = "M2-C 限速：4MB @ 1MB/s，窗口 1s，预计 ≥3s"
+    info["expected"]["dstListing"] = {"big.bin": 4 * 1024 * 1024}
+    info["expected"]["files"] = {"big.bin": {"action": "copy", "skipReason": ""}}
+    info["expected"]["minElapsedSeconds"] = 3.0
+    return info
+
+
 # 场景注册表：M2-B/C 新增夹具时在这里登记（名字 == run_all.py 里的场景名）。
 BUILDERS = {
     "m2a_basic": build_m2a,
+    "m2b_keepboth": build_m2b_keepboth,
+    "m2b_overwrite": build_m2b_overwrite,
+    "m2b_dedup": build_m2b_dedup,
+    "m2b_newer": build_m2b_newer,
+    "m2b_tree": build_m2b_tree,
+    "m2c_throttle": build_m2c_throttle,
 }
 
 # 别名：任务书里把这张表称作 SCENARIOS，留个别名便于按文档检索。
