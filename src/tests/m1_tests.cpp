@@ -15,6 +15,7 @@
 
 #include "copy_callbacks.h"
 #include "copy_engine.h"
+#include "usb_watcher.h"
 #include "file_filter.h"
 #include "json.h"
 #include "log.h"
@@ -1620,6 +1621,74 @@ void TestNameUtil(const std::wstring& root) {
     CHECK(markerRev.kind == copy::DecisionKind::Skip);
 }
 
+// ============================================================================
+// usb_watcher：队列语义（不需要真机 U 盘；窗口/通知可选开启）
+// ============================================================================
+void TestUsbWatcher() {
+    Section("usb_watcher: 掩码展开 / FIFO 串行 / 去重 / 出队校验");
+
+    // ① unitmask → 盘根（第 n 位 = 'A'+n）
+    const std::vector<std::wstring> fromMask = app::DrivesFromUnitMask(0x5UL); // A + C
+    CHECK_INT(fromMask.size(), 2);
+    CHECK_TEXT(fromMask[0], L"A:\\");
+    CHECK_TEXT(fromMask[1], L"C:\\");
+    CHECK(app::DrivesFromUnitMask(0).empty());
+
+    // ② 队列：FIFO + 同盘去重 + 出队校验
+    std::mutex recorderMutex;
+    std::vector<std::wstring> arrived;
+    std::vector<std::wstring> skipped; // 被 onLog 记录的"盘已移除"
+    app::WatcherCallbacks callbacks;
+    callbacks.onDriveArrived = [&](const std::wstring& root) {
+        const std::lock_guard<std::mutex> guard(recorderMutex);
+        arrived.push_back(root);
+    };
+    callbacks.onLog = [&](const std::wstring& message, bool isError) {
+        (void)isError;
+        if (message.find(L"盘已移除") != std::wstring::npos) {
+            const std::lock_guard<std::mutex> guard(recorderMutex);
+            skipped.push_back(message);
+        }
+    };
+
+    app::UsbWatcher watcher;
+    std::wstring error;
+    // 不开设备通知：无 U 盘也能验证队列
+    CHECK(watcher.Start(GetModuleHandleW(nullptr), callbacks, &error, false));
+    CHECK(error.empty());
+
+    // 出队校验固定为 true（真机上默认校 IsDriveReady）
+    watcher.SetValidityCheckForTesting([](const std::wstring&) { return true; });
+
+    CHECK(watcher.Enqueue(L"X:\\"));
+    CHECK(!watcher.Enqueue(L"X:\\")); // 已在队列
+    CHECK(watcher.Enqueue(L"Y:\\"));
+    CHECK(watcher.WaitIdle(3000));
+    {
+        const std::lock_guard<std::mutex> guard(recorderMutex);
+        CHECK_INT(static_cast<int>(arrived.size()), 2);
+        if (arrived.size() == 2) {
+            CHECK_TEXT(arrived[0], L"X:\\");
+            CHECK_TEXT(arrived[1], L"Y:\\");
+        }
+    }
+
+    // ③ 出队时盘已拔 → 不回调、只记一条 info（§17.34）
+    watcher.SetValidityCheckForTesting([](const std::wstring&) { return false; });
+    CHECK(watcher.Enqueue(L"Z:\\"));
+    CHECK(watcher.WaitIdle(3000));
+    {
+        const std::lock_guard<std::mutex> guard(recorderMutex);
+        CHECK_INT(static_cast<int>(arrived.size()), 2); // 没有新增
+        CHECK_INT(static_cast<int>(skipped.size()), 1);
+    }
+    CHECK_INT(static_cast<int>(watcher.PendingCount()), 0);
+
+    watcher.Stop();
+    // 停止后可重复调用（析构里还会调一次）
+    watcher.Stop();
+}
+
 } // namespace
 
 // 探针模式：m1_tests.exe --import-xml <settings.xml>
@@ -2201,6 +2270,7 @@ int wmain(int argc, wchar_t** argv) {
     TestNameUtil(root);
     TestCounters();
     TestCopyEngine(root);
+    TestUsbWatcher();
     TestLog(root);
 
     RemoveTree(root);
