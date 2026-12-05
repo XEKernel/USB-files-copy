@@ -18,6 +18,7 @@
 #include "copy_options.h"
 #include "json.h"
 #include "jsonl_writer.h"
+#include "name_util.h"
 #include "path_util.h"
 #include "settings.h"
 #include "volume.h"
@@ -723,8 +724,8 @@ int RunHeadlessImpl(const std::vector<std::wstring>& args) {
     }
 
     // ---- 2. M2-A 明确未实现的开关：诚实报错，不静默忽略 ----
-    if (parsed.reverse) {
-        WriteStderrLine(L"ERROR --reverse 尚未实现（M2-E 反向复制），本版本只支持正向复制");
+    if (false) { // --reverse 已实现（M2-E）；保留分支位置便于将来加校验
+        WriteStderrLine(L"ERROR --reverse 校验占位");
         return kExitUsage;
     }
     if (parsed.watch) {
@@ -872,17 +873,48 @@ int RunHeadlessImpl(const std::vector<std::wstring>& args) {
         }
     }
 
+    // ---- 9b. 反向复制（M2-E，§17.59）----
+    //   源 = 本地备份根 \ {卷标}_{序列号}（名字用**目标盘**算，不能拿别的盘）
+    //   目标 = 该盘的根；relativeTargetDir 必须为空（文件直接写回盘根）
+    //   `.reverse_copied` 已存在 → 本盘不再反向（每盘一次，D28）
+    bool reverseDone = false;
+    std::wstring reverseMarkerPath;
+    if (parsed.reverse) {
+        if (driveRoot.empty()) {
+            WriteStderrLine(L"ERROR --reverse 必须同时给 --drive（要写回的 U 盘）");
+            return kExitUsage;
+        }
+        const std::wstring driveLabel = volume::GetVolumeLabel(driveRoot);
+        const std::wstring driveLetter = volume::DriveLetterOf(driveRoot);
+        const std::wstring driveSerial = volume::GetDriveId(driveRoot);
+        const std::wstring folderName =
+            copy::BuildDriveFolderName(driveLabel, driveLetter, driveSerial);
+
+        // targetRoot 此时是「本地备份根」（--target 或配置 TargetDirectory）
+        sourceRoot = path::Combine(targetRoot, folderName);
+        targetRoot = driveRoot;
+
+        reverseMarkerPath = path::Combine(driveRoot, options.reverseCopyMarker);
+        reverseDone = path::FileExists(reverseMarkerPath);
+    }
+
     // ---- 10. 源目录必须已存在（--source 任意目录；--drive 时为盘根）----
-    if (!path::DirectoryExists(sourceRoot)) {
+    if (!path::DirectoryExists(sourceRoot) && !reverseDone) {
         std::wstring message = L"ERROR 源目录不存在：";
         message += sourceRoot;
+        if (parsed.reverse) {
+            message += L"（反向复制要找的是「本地备份根\\卷标_序列号」；"
+                       L"请确认该盘曾用同一程序正向备份过）";
+        }
         WriteStderrLine(message);
         return kExitUsage;
     }
 
     // ---- 11. GetDriveId → 白名单校验（§17.40）→ RecordDriveInsertion（§17.49）----
     std::wstring driveId;
-    const std::wstring sourceVolumeRoot = volume::VolumeRootOf(sourceRoot);
+    // 正向看源盘、反向看目标盘（§17.74：一个函数三处调用，都是"这张盘"）
+    const std::wstring sourceVolumeRoot =
+        volume::VolumeRootOf(parsed.reverse ? driveRoot : sourceRoot);
     if (!sourceVolumeRoot.empty()) {
         driveId = volume::GetDriveId(sourceVolumeRoot);
     }
@@ -938,7 +970,7 @@ int RunHeadlessImpl(const std::vector<std::wstring>& args) {
     // ---- 13. 首行 batch（§13 A 表）----
     jsonl::BatchLine batch;
     batch.index = 1; // --once 恒为 1（§17.64）
-    batch.direction = L"forward";
+    batch.direction = parsed.reverse ? L"reverse" : L"forward";
     batch.drive = driveDisplay; // 没有 --drive 时为空串
     batch.startedFt = startedFt;
     if (!writer.WriteLine(jsonl::FormatBatch(batch))) {
@@ -1029,11 +1061,47 @@ int RunHeadlessImpl(const std::vector<std::wstring>& args) {
     copy::EngineParams engineParams;
     engineParams.sourceRoot = sourceRoot;
     engineParams.targetRoot = targetRoot;
-    engineParams.relativeTargetDir = parsed.folderName;
-    engineParams.reverseCopy = false;
+    // 反向时文件直接落在盘根（C# `CopyDirectoryAsync(..., relativeTargetDir="")`）
+    engineParams.relativeTargetDir = parsed.reverse ? std::wstring() : parsed.folderName;
+    engineParams.reverseCopy = parsed.reverse;
     engineParams.dryRun = parsed.dryRun;
     engineParams.cancelAfterMs = parsed.cancelAfterMs;
-    const copy::EngineStats stats = copy::RunCopyEngine(engineParams, options, callbacks);
+    copy::EngineStats stats{};
+    if (reverseDone && parsed.reverse) {
+        LogEntry entry;
+        entry.message = L"该盘已反向复制过（存在 " + options.reverseCopyMarker +
+                        L"），本次跳过：" + driveDisplay;
+        entry.isError = false;
+        if (parsed.emitLog) {
+            (void)writer.WriteLine(jsonl::FormatLog(L"info", entry.message));
+        }
+        stats.logLines = 0;
+    } else {
+        stats = copy::RunCopyEngine(engineParams, options, callbacks);
+    }
+
+    // ---- 16b. 反向复制成功后写 .reverse_copied（D28 裁决：成功后写，失败不写）----
+    if (parsed.reverse && !reverseDone && !stats.cancelled && stats.failure == 0 &&
+        !parsed.dryRun && !reverseMarkerPath.empty()) {
+        SYSTEMTIME now{};
+        GetLocalTime(&now);
+        wchar_t stamp[64]{};
+        swprintf_s(stamp, L"反向复制完成于: %04u-%02u-%02u %02u:%02u:%02u",
+                   static_cast<unsigned>(now.wYear), static_cast<unsigned>(now.wMonth),
+                   static_cast<unsigned>(now.wDay), static_cast<unsigned>(now.wHour),
+                   static_cast<unsigned>(now.wMinute), static_cast<unsigned>(now.wSecond));
+        const std::string text = util::ToUtf8(std::wstring(stamp));
+        util::HandleGuard marker(CreateFileW(path::ToExtended(reverseMarkerPath).c_str(),
+                                             GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                             FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (marker) {
+            DWORD written = 0;
+            (void)WriteFile(marker.get(), text.data(), static_cast<DWORD>(text.size()), &written,
+                            nullptr);
+        } else {
+            WriteStderrLine(L"WARN 写反向标记失败：" + reverseMarkerPath);
+        }
+    }
 
     // ---- 17. 末行 summary（§13 D 表 + §17.69：没有独立 counts 字段）----
     const long long durationMs = static_cast<long long>(GetTickCount64() - tickStart);

@@ -2122,6 +2122,58 @@ void TestCopyEngine(const std::wstring& root) {
         CHECK(relC->dstExists);
         CHECK_INT(relC->dstBytes, 5);
     }
+
+    // ---- 11) 反向复制（M2-E）：标记文件自身被跳过，其余照常复制 ----
+    //   reverse=true → 跳过 `.reverse_copied`（上一次反向留下的标记）
+    const std::wstring revSrc = path::Combine(engineRoot, L"rev_src");
+    const std::wstring revDst = path::Combine(engineRoot, L"rev_dst");
+    CHECK(settings::EnsureDirectory(revSrc));
+    CHECK(WriteBytes(path::Combine(revSrc, L"a.txt"), "abc"));
+    CHECK(WriteBytes(path::Combine(revSrc, L".reverse_copied"), "done"));
+
+    copy::CopyOptions revOptions;
+    revOptions.searchPatterns = {L"*.*"};
+    revOptions.compareContent = false; // 目标为空，去重与否都不影响
+    copy::EngineParams revParams;
+    revParams.sourceRoot = revSrc;
+    revParams.targetRoot = revDst;
+    revParams.reverseCopy = true;
+    Recorder rev;
+    const copy::CopyCallbacks revCallbacks = BuildCallbacks(rev);
+    const copy::EngineStats revStats = copy::RunCopyEngine(revParams, revOptions, revCallbacks);
+    CHECK_INT(revStats.total, 1); // 只有 a.txt 进结论；标记文件是普通 skip
+    const copy::FileReport* revMarker = FindReport(rev.files, L".reverse_copied");
+    CHECK(revMarker != nullptr);
+    if (revMarker != nullptr) {
+        CHECK(revMarker->kind == copy::DecisionKind::Skip);
+        CHECK_TEXT(revMarker->reason, L"marker-file");
+    }
+    CHECK(path::FileExists(path::Combine(revDst, L"a.txt")));
+    CHECK(!path::FileExists(path::Combine(revDst, L".reverse_copied")));
+
+    //   forward=true → 跳过旧版兼容标记 `copy.stop`
+    const std::wstring fwdSrc = path::Combine(engineRoot, L"fwd_src");
+    const std::wstring fwdDst = path::Combine(engineRoot, L"fwd_dst");
+    CHECK(settings::EnsureDirectory(fwdSrc));
+    CHECK(WriteBytes(path::Combine(fwdSrc, L"b.txt"), "xyz"));
+    CHECK(WriteBytes(path::Combine(fwdSrc, L"copy.stop"), "stop"));
+
+    copy::CopyOptions fwdOptions;
+    fwdOptions.searchPatterns = {L"*.*"};
+    copy::EngineParams fwdParams;
+    fwdParams.sourceRoot = fwdSrc;
+    fwdParams.targetRoot = fwdDst;
+    Recorder fwd;
+    const copy::CopyCallbacks fwdCallbacks = BuildCallbacks(fwd);
+    const copy::EngineStats fwdStats = copy::RunCopyEngine(fwdParams, fwdOptions, fwdCallbacks);
+    CHECK_INT(fwdStats.total, 1);
+    const copy::FileReport* fwdMarker = FindReport(fwd.files, L"copy.stop");
+    CHECK(fwdMarker != nullptr);
+    if (fwdMarker != nullptr) {
+        CHECK_TEXT(fwdMarker->reason, L"marker-file");
+    }
+    CHECK(path::FileExists(path::Combine(fwdDst, L"b.txt")));
+    CHECK(!path::FileExists(path::Combine(fwdDst, L"copy.stop")));
 }
 
 int wmain(int argc, wchar_t** argv) {
