@@ -1,6 +1,7 @@
 # C++ / Win32 客户端（重构中）
 
-当前状态：**M1 公共库完成 + 界面完成**。复制引擎、U 盘监听、服务器上传均未接入，按钮只记录日志。
+当前状态：**M1/M2/M3 完成 —— 客户端功能闭合**（设置持久化 / 立即复制 / U 盘监听 / 托盘通知 / 热键）。
+唯一未接入的是**服务器上传**（M4，WinHTTP），服务器配置页的按钮目前诚实报「后端未接入」。
 
 - 目标：C++（MSVC）+ 原生 Win32，无框架；Win10+；单文件（静态 CRT `/MT`）
 - 规划：仓库上一级 `重构规划-CPP-Win32.md`
@@ -17,8 +18,8 @@
 .\build.ps1                 # 完整版    → out\bin\release\UsbCopy.exe
 .\build.ps1 -Lite           # 单机版    → out\bin\release-lite\UsbCopyLite.exe
 .\build.ps1 -Config debug   # 调试版（/Od /Zi + PDB）
-.\build.ps1 -Tests          # M1 测试   → out\bin\release-tests\m1_tests.exe（560 项）
-.\build.ps1 -Tests -Lite    # 单机版测试 → out\bin\release-tests-lite\（549 项，验 server 裁剪）
+.\build.ps1 -Tests          # M1 测试   → out\bin\release-tests\m1_tests.exe（804 项）
+.\build.ps1 -Tests -Lite    # 单机版测试 → out\bin\release-tests-lite\（793 项，验 server 裁剪）
 .\build.ps1 -Tests -Run     # 构建并直接跑测试
 .\build.ps1 -Lite -Run      # 构建并启动
 ```
@@ -58,9 +59,15 @@ src/
     copy_callbacks.h/.cpp CopyCallbacks 四回调 + Counters（D30：每个最终决策立即上报）
   client/
     app/
-      main.cpp           WinMain、单实例、COM、通用控件初始化、--tab 解析
-      MainWindow.h/.cpp  窗口、页签、页容器、控件工厂、布局、日志视图、托盘
-      ui_settings.h      界面状态模型（M3 将替换为 settings::AppSettings）
+      main.cpp           WinMain、单实例、COM、通用控件初始化、--tab / --hidden 解析
+      MainWindow.h/.cpp  窗口、页签、页容器、控件工厂、布局、托盘；控件 ID 枚举
+      MainWindow.Backend.cpp  设置流 / 复制编排 / 监听接线 / 热键 / 托盘通知（M3）
+      settings_bridge.h/.cpp  AppSettings → CopyOptions（GUI 与 --headless 同源）
+      hotkeys.h/.cpp     全局热键：U→S→B 唤回、3 秒内 5×ESC 退出
+      headless.h/.cpp    --headless 控制台入口（JSONL 输出，验收用）
+      copy_engine.h/.cpp 复制引擎（遍历 / CopyFileExW / 冲突策略 / 去重 / 限速 / 目录树）
+      usb_watcher.h/.cpp 设备通知 + 盘级串行队列
+      ui_settings.h      早期界面的状态模型（仅布局参考，持久化已走 settings::AppSettings）
     res/
       app.rc             图标 + 清单 + 版本信息
       app.manifest       ComCtl v6 / PerMonitorV2 / longPathAware / asInvoker
@@ -110,13 +117,20 @@ tools/
   29 字节），密文以 **Base64** 存盘，与 C# 版可互相解密。
   改这块后必须跑 `tools\interop\verify_dpapi_settings.py`（让 C# 版真实参与一次加解密）。
 
-## 尚未接入（后续里程碑）
+## 已完成 / 未完成
 
-| 项 | 计划 |
+| 项 | 状态 |
 |---|---|
-| 配置 UI 接线（600ms 防抖、「保存设置」按钮、日志路径跟随目标） | M3 |
-| U 盘监听（`RegisterDeviceNotification`）+ 启动补扫 | M2 |
-| 复制引擎（过滤/去重/限速/目录树/反向复制） | M2 |
-| 服务器上传（WinHTTP）+ 远程浏览 | M4 |
-| 托盘热键（U→S→B、ESC×5）、开机自启 | M3 |
-| 无 UI 的 `--headless` 模式（便于自动化验证） | M2 |
+| 复制引擎（过滤/去重/限速/目录树/反向复制） | ✅ M2 |
+| U 盘监听（`RegisterDeviceNotification`）+ 启动补扫 + 盘级串行队列 | ✅ M2 |
+| 无 UI 的 `--headless` 模式（便于自动化验证） | ✅ M2 |
+| 配置 UI 接线（600ms 防抖、「保存设置」、日志路径跟随目标） | ✅ M3 |
+| 托盘热键（U→S→B、5×ESC）、开机自启（含隐藏启动） | ✅ M3 |
+| 立即复制 / 取消复制 / 插入即复制 / 完成通知 | ✅ M3 |
+| 服务器上传（WinHTTP）+ 远程浏览 | ⬜ M4 |
+| 服务端（HTTP.sys + Web 面板） | ⬜ M5 |
+| 双版本打包 / CI 切换 / 灰度 | ⬜ M6 |
+
+> **新增模块别忘 build.ps1**：`$commonSources` 里的源文件按**文件名**生成 obj，
+> 新增文件要同时加到「客户端」与「测试」两个列表（测试链接 `copy_engine` /
+> `settings_bridge` / `hotkeys` / `usb_watcher`，不链接 `MainWindow.cpp`）。

@@ -6,9 +6,12 @@
 #include <shobjidl.h>
 #include <winternl.h>   // RTL_OSVERSIONINFOW
 
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "log.h"
+#include "path_util.h"
 #include "win_util.h"
 
 namespace {
@@ -36,96 +39,29 @@ constexpr const wchar_t* kAppVersion = L"1.8.0";
 constexpr const wchar_t* kGithubUrl = L"https://github.com/XEKernel/USB-files-copy";
 constexpr const wchar_t* kBilibiliUrl = L"https://space.bilibili.com/3493093313707357";
 
-enum : int {
-    ID_TAB = 1000,
-
-    // ---- 主界面 ----
-    ID_TARGET_EDIT = 1101,
-    ID_BROWSE_TARGET = 1102,
-    ID_SAVE_LOCAL = 1103,
-    ID_SAVE_SERVER = 1104,
-
-    ID_TYPE_WORD = 1110,
-    ID_TYPE_PPT = 1111,
-    ID_TYPE_EXCEL = 1112,
-    ID_TYPE_PDF = 1113,
-    ID_TYPE_IMAGE = 1114,
-    ID_TYPE_VIDEO = 1115,
-    ID_TYPE_AUDIO = 1116,
-    ID_TYPE_ARCHIVE = 1117,
-    ID_TYPE_ALL = 1118,
-    ID_TYPE_CUSTOM = 1119,
-    ID_CUSTOM_EXT_EDIT = 1120,
-
-    ID_DUP_SKIP = 1130,
-    ID_DUP_OVERWRITE = 1131,
-    ID_DUP_KEEP_BOTH = 1132,
-    ID_DUP_NEWER = 1133,
-
-    ID_LIMIT_SIZE = 1140,
-    ID_MAX_SIZE_EDIT = 1141,
-
-    ID_LIMIT_SPEED = 1150,
-    ID_SPEED_MIN_EDIT = 1151,
-    ID_SPEED_COMBO = 1152,
-
-    ID_LOG_EDIT = 1160,
-    ID_CLEAR_LOG = 1161,
-    ID_RUN_BACKGROUND = 1162,
-
-    // ---- 高级 ----
-    ID_FILTER_NAME = 1200,
-    ID_NAME_KEYWORDS = 1201,
-    ID_FILTER_FOLDER = 1202,
-    ID_FOLDER_KEYWORDS = 1203,
-
-    ID_CREATE_TREE = 1210,
-    ID_LIMIT_DEPTH = 1211,
-    ID_DEPTH_EDIT = 1212,
-
-    ID_LOG_SUCCESS = 1220,
-    ID_LOG_ERROR = 1221,
-    ID_LOG_NEUTRAL = 1222,
-    ID_LOG_TO_FILE = 1223,
-    ID_LOG_TO_WINDOW = 1224,
-
-    ID_STOP_FILE = 1230,
-    ID_STOP_FILE_EDIT = 1231,
-    ID_REVERSE_FILE = 1232,
-    ID_REVERSE_FILE_EDIT = 1233,
-
-    ID_WHITELIST = 1240,
-    ID_WHITELIST_EDIT = 1241,
-
-    ID_AUTOSTART = 1250,
-    ID_AUTOSTART_HIDDEN = 1251,
-    ID_TRAY_ICON = 1252,
-    ID_NOTIFY_COMPLETE = 1253,
-
-    // ---- 服务器（仅完整版）----
-    ID_SRV_LOCAL = 1300,
-    ID_SRV_SERVER = 1301,
-    ID_SRV_ADDRESS = 1302,
-    ID_SRV_PORT = 1303,
-    ID_SRV_TOKEN = 1304,
-    ID_SRV_PASSWORD = 1305,
-    ID_SRV_HTTPS = 1306,
-    ID_SRV_CHUNKED = 1307,
-    ID_SRV_CHUNK_SIZE = 1308,
-    ID_SRV_TEST = 1309,
-    ID_SRV_BROWSE = 1310,
-    ID_SRV_STATUS = 1311,
-
-    // ---- 关于 ----
-    ID_LINK_GITHUB = 1400,
-    ID_LINK_BILIBILI = 1401,
-
-    // ---- 托盘菜单 ----
-    ID_TRAY_SHOW = 1500,
-    ID_TRAY_EXIT = 1501,
-};
 
 const wchar_t* const kSpeedOptions[] = { L"1 MB/s", L"2 MB/s", L"5 MB/s", L"10 MB/s" };
+
+// 哪些 ID 的变更需要触发「防抖保存」。按钮类（浏览/清空/立即复制/保存/测试连接/链接）
+// 不产生配置值，排除掉；其余落在两个区间里的都是配置控件。
+bool IsSettingsControl(int id) {
+    switch (id) {
+        case ID_LOG_EDIT:          // 只读日志框：EM_REPLACESEL 会发 EN_CHANGE，绝不能当配置
+        case ID_BROWSE_TARGET:
+        case ID_CLEAR_LOG:
+        case ID_RUN_BACKGROUND:
+        case ID_SAVE_SETTINGS:
+        case ID_COPY_NOW:
+        case ID_SRV_TEST:
+        case ID_SRV_BROWSE:
+        case ID_LINK_GITHUB:
+        case ID_LINK_BILIBILI:
+            return false;
+        default:
+            break;
+    }
+    return (id >= 1101 && id <= 1253) || (id >= 1302 && id <= 1311);
+}
 
 // 默认保存目录：桌面\U盘文件备份（与 C# 版行为一致）
 std::wstring DefaultTargetDir() {
@@ -329,7 +265,18 @@ LRESULT MainWindow::Handle(UINT msg, WPARAM wParam, LPARAM lParam) {
             ApplyPageVisibility(initialTab_);
         }
 
-        AddTrayIcon();
+        // 日志 sink 必须在加载设置之前挂上：加载过程的日志也要进窗口
+        usbcopy::log::Engine::Instance().SetSink([this](const std::wstring& line) {
+            auto* payload = new std::wstring(line);
+            if (hwnd_ == nullptr ||
+                !PostMessageW(hwnd_, kMsgCopyLog, 0, reinterpret_cast<LPARAM>(payload))) {
+                delete payload;
+            }
+        });
+
+        AddTrayIcon();              // 顺带设置窗口图标；是否显示由设置决定
+        LoadSettingsFromDisk();     // 含 C# settings.xml 一次性导入
+        ApplyRuntimeSettings();     // 日志开关/文件路径、自启动、托盘可见性
 
         AppendLog(std::wstring(L"界面已就绪（C++/Win32 原生实现，版本 ") + kAppVersion + L"）");
 #if defined(LOCAL_ONLY)
@@ -337,7 +284,12 @@ LRESULT MainWindow::Handle(UINT msg, WPARAM wParam, LPARAM lParam) {
 #else
         AppendLog(L"版本：完整版（支持服务器连接）");
 #endif
-        AppendLog(L"当前为界面预览：复制引擎 / U 盘监听 / 上传均未接入，按钮只记录日志。");
+
+        StartWatcher();             // 设备通知 + 启动补扫（先监听再快照）
+
+        // 全局热键（C# KeyboardHook）：U→S→B 唤回窗口、3 秒内 5×ESC 退出
+        hotkeys_.Start(hwnd_, kMsgHotkeyShow, kMsgHotkeyExit);
+
         SetCounters(0, 0, 0);
         return 0;
     }
@@ -386,8 +338,21 @@ LRESULT MainWindow::Handle(UINT msg, WPARAM wParam, LPARAM lParam) {
         if (code == BN_CLICKED || code == 0) {
             OnCommand(id, code);
         }
+        // 配置控件的任何变化 → 600ms 防抖保存（与 C# 的自动保存一致：
+        // 不依赖退出时保存，进程被强杀也不会丢最后一次修改）
+        if (settingsLoaded_ && IsSettingsControl(id) &&
+            (code == EN_CHANGE || code == CBN_SELCHANGE || code == BN_CLICKED || code == 0)) {
+            RequestDelayedSave();
+        }
         return 0;
     }
+
+    case WM_TIMER:
+        if (wParam == 1) {
+            OnSaveTimer();
+            return 0;
+        }
+        break;
 
     case WM_CTLCOLORSTATIC: {
         HDC dc = reinterpret_cast<HDC>(wParam);
@@ -405,6 +370,43 @@ LRESULT MainWindow::Handle(UINT msg, WPARAM wParam, LPARAM lParam) {
         ShowFromSecondInstance();
         return 0;
 
+    case kMsgCopyLog: {
+        std::unique_ptr<std::wstring> line(reinterpret_cast<std::wstring*>(lParam));
+        if (line) {
+            HandleCopyLog(*line);
+        }
+        return 0;
+    }
+
+    case kMsgCopyCounts:
+        HandleCopyCounts(static_cast<int>(wParam), LOWORD(lParam), HIWORD(lParam));
+        return 0;
+
+    case kMsgCopyDone: {
+        std::unique_ptr<CopyDoneInfo> info(reinterpret_cast<CopyDoneInfo*>(lParam));
+        if (info) {
+            HandleCopyDone(*info);
+        }
+        return 0;
+    }
+
+    case kMsgHotkeyShow:
+        ShowFromSecondInstance();
+        return 0;
+
+    case kMsgHotkeyExit:
+        // 走与关闭按钮完全相同的链路（保存设置 / 取消复制 / 停监听 / 去托盘）
+        SendMessageW(hwnd_, WM_CLOSE, 0, 0);
+        return 0;
+
+    case kMsgDriveArrived: {
+        std::unique_ptr<std::wstring> drive(reinterpret_cast<std::wstring*>(lParam));
+        if (drive) {
+            HandleDriveArrived(*drive);
+        }
+        return 0;
+    }
+
     case kMsgTray: {
         switch (LOWORD(lParam)) {
         case WM_RBUTTONUP:
@@ -421,6 +423,17 @@ LRESULT MainWindow::Handle(UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_CLOSE:
+        // 退出链路：保存设置 → 取消复制 → 停监听 → 等复制线程退出 → 去托盘
+        if (settingsLoaded_) {
+            SaveNow(false);
+        }
+        hotkeys_.Stop();
+        CancelCopy();
+        watcher_.Stop();
+        if (copyThread_.joinable()) {
+            copyThread_.join();
+        }
+        KillTimer(hwnd_, 1);
         RemoveTrayIcon();
         DestroyWindow(hwnd_);
         return 0;
@@ -601,8 +614,8 @@ void MainWindow::CreateGeneralPage() {
 
     // ---- 版本说明 ----
     AddGroup(L"当前版本说明", 460, 240, 468, 72);
-    AddLabel(L"C++/Win32 原生重写的界面预览：", 472, 258, 440, 18);
-    AddLabel(L"控件、页签、DPI、托盘已实现；后端尚未接入。", 472, 278, 440, 18);
+    AddLabel(L"C++/Win32 原生重写（界面与后端已接通）：", 472, 258, 440, 18);
+    AddLabel(L"设置持久化、立即复制、U盘监听、托盘通知均已实现。", 472, 278, 440, 18);
 
     // ---- 日志 ----
     AddGroup(L"运行日志", 0, 318, kPageW, 212);
@@ -610,6 +623,8 @@ void MainWindow::CreateGeneralPage() {
                           WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
                           ID_LOG_EDIT, 12, 342, kPageW - 24, 144, WS_EX_CLIENTEDGE);
     counterLabel_ = AddLabel(L"本次复制：共 0 个，成功 0 个，失败 0 个", 12, 494, 420, 18);
+    AddButton(L"保存设置", ID_SAVE_SETTINGS, 542, 490, 84, 24);
+    AddButton(L"立即复制", ID_COPY_NOW, 634, 490, 88, 24);
     AddButton(L"清空日志", ID_CLEAR_LOG, 730, 490, 84, 24);
     AddButton(L"后台运行", ID_RUN_BACKGROUND, 824, 490, 92, 24);
 }
@@ -750,7 +765,7 @@ void MainWindow::CreateAboutPage() {
         SendMessageW(title, WM_SETFONT, reinterpret_cast<WPARAM>(fontBold_), TRUE);
     }
 
-    AddLabel((std::wstring(L"版本 ") + kAppVersion + L"（C++/Win32 原生实现 · 界面预览）").c_str(),
+    AddLabel((std::wstring(L"版本 ") + kAppVersion + L"（C++/Win32 原生实现）").c_str(),
              0, 38, 700, 20);
 
 #if defined(LOCAL_ONLY)
@@ -764,7 +779,7 @@ void MainWindow::CreateAboutPage() {
 
     // 左右两块填满页面，避免大块空白
     AddGroup(L"关于本版本", 0, 140, 452, 300);
-    AddLabel(L"• 仅实现界面：复制/监听/上传尚未接入。", 12, 162, 420, 18);
+    AddLabel(L"• 客户端功能已接入：设置持久化 / 复制 / 监听 / 托盘。", 12, 162, 420, 18);
     AddLabel(L"• 纯 Win32 控件，无 MFC/WinForms/Qt。", 12, 184, 420, 18);
     AddLabel(L"• 单文件：静态 CRT（/MT），无随附 DLL。", 12, 206, 420, 18);
     AddLabel(L"• 高 DPI：PerMonitorV2 + 按 DPI 缩放。", 12, 228, 420, 18);
@@ -782,10 +797,10 @@ void MainWindow::CreateAboutPage() {
     AddLabel(L"界面框架：Win32 + ComCtl32 v6", 472, 206, 440, 18);
     AddLabel(L"运行时：静态 CRT（无外部依赖）", 472, 228, 440, 18);
     AddLabel(L"字符集：Unicode（UTF-16 Win32 / UTF-8 落盘）", 472, 250, 440, 18);
-    AddLabel(L"配置目录：待接入（计划 %APPDATA%\\UsbCopy）", 472, 272, 440, 18);
+    AddLabel(L"配置：settings.json（程序目录优先，其次 %APPDATA%\\UsbCopy）", 472, 272, 440, 18);
     AddLabel(L"程序目录：", 472, 294, 440, 18);
     AddLabel(exeDir.c_str(), 472, 316, 448, 18);
-    AddLabel(L"日志：待接入（计划 CopyLog.txt）", 472, 338, 440, 18);
+    AddLabel(L"日志：CopyLog.txt（保存目录下，超 5MB 轮转）", 472, 338, 440, 18);
     AddLabel(L"构建：MSVC / 静态链接 / 单文件", 472, 360, 440, 18);
 }
 
@@ -914,6 +929,23 @@ void MainWindow::OnCommand(int id, int /*code*/) {
         ClearLog();
         break;
 
+    case ID_SAVE_SETTINGS:
+        SaveNow(true);
+        break;
+
+    case ID_COPY_NOW:
+        // 一个按钮两种角色：空闲=立即复制，复制中=取消（省一个按钮位）
+        if (copying_.load()) {
+            CancelCopy();
+        } else {
+            StartManualCopy();
+        }
+        break;
+
+    case ID_TRAY_COPY:
+        StartManualCopy();
+        break;
+
     case ID_RUN_BACKGROUND:
         ShowWindow(hwnd_, SW_HIDE);
         if (trayAdded_) {
@@ -1008,38 +1040,9 @@ void MainWindow::BrowseTargetFolder() {
 }
 
 void MainWindow::AppendLog(const std::wstring& text, bool isError) {
-    if (logEdit_ == nullptr) {
-        return;
-    }
-
-    SYSTEMTIME now{};
-    GetLocalTime(&now);
-
-    wchar_t prefix[64]{};
-    swprintf_s(prefix, L"[%02u:%02u:%02u] ", now.wHour, now.wMinute, now.wSecond);
-
-    std::wstring line = prefix;
-    if (isError) {
-        line += L"[错误] ";
-    }
-    line += text;
-    line += L"\r\n";
-
-    int length = GetWindowTextLengthW(logEdit_);
-    SendMessageW(logEdit_, EM_SETSEL, static_cast<WPARAM>(length), static_cast<LPARAM>(length));
-    SendMessageW(logEdit_, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(line.c_str()));
-    SendMessageW(logEdit_, EM_SCROLLCARET, 0, 0);
-
-    ++logLines_;
-    if (logLines_ > kMaxLogLines) {
-        // 与 C# 版一致：只丢弃最早 1 行（逐行滚动，不会一次掉一大段）
-        LRESULT cut = SendMessageW(logEdit_, EM_LINEINDEX, 1, 0);
-        if (cut > 0) {
-            SendMessageW(logEdit_, EM_SETSEL, 0, static_cast<LPARAM>(cut));
-            SendMessageW(logEdit_, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(L""));
-            --logLines_;
-        }
-    }
+    // 一律走日志引擎：过滤开关（成功/错误/普通）、文件写入、窗口 sink 都在那里，
+    // 界面侧的日志与引擎侧的日志因此走同一条路径（行格式 `[HH:mm:ss] msg`）。
+    usbcopy::log::Engine::Instance().Write(text, isError);
 }
 
 void MainWindow::ClearLog() {
@@ -1054,8 +1057,9 @@ void MainWindow::SetCounters(int total, int success, int failed) {
     if (counterLabel_ == nullptr) {
         return;
     }
+    // 文案与 C# 的 lblCount 原文一致（§17.27：`total` 后面没有"个"）
     wchar_t text[160]{};
-    swprintf_s(text, L"本次复制：共 %d 个，成功 %d 个，失败 %d 个", total, success, failed);
+    swprintf_s(text, L"一共复制%d文件，成功%d个，失败%d个", total, success, failed);
     SetWindowTextW(counterLabel_, text);
 }
 
@@ -1095,6 +1099,7 @@ void MainWindow::ShowTrayMenu() {
         return;
     }
     AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW, L"显示主窗口");
+    AppendMenuW(menu, MF_STRING, ID_TRAY_COPY, L"立即复制所有U盘");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"退出");
 

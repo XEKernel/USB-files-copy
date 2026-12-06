@@ -26,6 +26,7 @@
 //  M2-B/C 会在此文件继续加：冲突策略、内容去重、限速、目录树。
 // ============================================================================
 
+#include <atomic>
 #include <string>
 
 #include "copy_callbacks.h"
@@ -46,6 +47,10 @@ struct EngineParams {
     bool dryRun = false;
     // >0：从 RunCopyEngine 进入开始计时，到点取消（§17.33 计时起点）
     long long cancelAfterMs = 0;
+    // 外部取消（M3 GUI）：用户点「取消复制」时置 true。
+    // 与 cancelAfterMs 是**同一套检查点**（CancelDue），语义都是 D38 的 Cancelled。
+    // 生命周期由调用方保证（GUI 用 MainWindow 的成员 atomic）。
+    const std::atomic<bool>* userCancel = nullptr;
 };
 
 struct EngineStats {

@@ -15,6 +15,8 @@
 
 #include "copy_callbacks.h"
 #include "copy_engine.h"
+#include "settings_bridge.h"
+#include "hotkeys.h"
 #include "usb_watcher.h"
 #include "file_filter.h"
 #include "json.h"
@@ -2245,6 +2247,187 @@ void TestCopyEngine(const std::wstring& root) {
     CHECK(!path::FileExists(path::Combine(fwdDst, L"copy.stop")));
 }
 
+
+// M3：GUI 与 headless 共用同一套 AppSettings → CopyOptions 映射，这里把映射的
+// 几个"容易分叉"的点钉死（分组顺序、去重、深度回退、限速映射）。
+void TestSettingsBridge() {
+    Section("settings_bridge: AppSettings → CopyOptions（GUI 与 headless 同源）");
+
+    settings::AppSettings appSettings;
+    settings::SetDefaults(appSettings);
+    copy::CopyOptions options;
+    app::ApplyAppSettings(appSettings, options);
+
+    // 分组顺序：PPT 先于 Word（FileCategories 的顺序，不是界面顺序）
+    CHECK(!options.searchPatterns.empty());
+    CHECK_TEXT(options.searchPatterns.front(), L"*.ppt");
+
+    // 未勾选"限制目录深度" → int.MaxValue（不是控件里的 3）
+    CHECK_INT(options.maxDirectoryDepth, (std::numeric_limits<int>::max)());
+    appSettings.limitDirectoryDepth = true;
+    appSettings.maxDirectoryDepth = 2;
+    app::ApplyAppSettings(appSettings, options);
+    CHECK_INT(options.maxDirectoryDepth, 2);
+    appSettings.limitDirectoryDepth = false;
+
+    // "所有文件"短路：只留 *.*，忽略其它勾选
+    appSettings.copyAllFiles = true;
+    std::vector<std::wstring> all = app::BuildSearchPatterns(appSettings);
+    CHECK_INT(static_cast<int>(all.size()), 1);
+    CHECK_TEXT(all.front(), L"*.*");
+    appSettings.copyAllFiles = false;
+
+    // 自定义扩展：逗号切分 → Trim → TrimStart('.') → 数值去重仍是**区分大小写**
+    appSettings.copyPpt = appSettings.copyWord = appSettings.copyExcel = false;
+    appSettings.copyPdf = appSettings.copyImage = appSettings.copyVideo = false;
+    appSettings.copyAudio = appSettings.copyCompressed = false;
+    appSettings.useCustomExtensions = true;
+    appSettings.customExtensions = L" .abc , def ,.ABC ";
+    std::vector<std::wstring> custom = app::BuildSearchPatterns(appSettings);
+    CHECK_INT(static_cast<int>(custom.size()), 3);
+    CHECK_TEXT(custom[0], L"*.abc");
+    CHECK_TEXT(custom[1], L"*.def");
+    CHECK_TEXT(custom[2], L"*.ABC");
+
+    // 限速下拉 0..3 → 1/2/5/10 MB/s；越界回落 2 MB/s（C# 的映射）
+    CHECK_INT(app::SpeedLimitBytesPerSecond(0), 1 * 1024 * 1024);
+    CHECK_INT(app::SpeedLimitBytesPerSecond(2), 5 * 1024 * 1024);
+    CHECK_INT(app::SpeedLimitBytesPerSecond(9), 2 * 1024 * 1024);
+    CHECK_INT(app::MegabytesToBytes(2), 2 * 1024 * 1024);
+
+    // 白名单 / 关键词都走 ParseKeywords（忽略大小写去重）
+    appSettings.enableWhitelist = true;
+    appSettings.whitelistDriveIds = L"1A2B3C4D, 1a2b3c4d";
+    app::ApplyAppSettings(appSettings, options);
+    CHECK_INT(static_cast<int>(options.whitelistedDriveIds.size()), 1);
+}
+
+// M3：GUI 的「取消复制」走 params.userCancel，与 --cancel-after 共用检查点。
+// 取消必须落在**复制进行中**（onProgress 里置位）才会产生 D38 的 Cancelled 决策；
+// 落在一个文件结束、下一个还没开始的间隙时，只置 stats.cancelled（真实且合理）。
+void TestEngineUserCancel(const std::wstring& root) {
+    Section("copy_engine: 外部取消（M3 的取消复制按钮）");
+
+    const std::wstring source = path::Combine(root, L"m3cancel_src");
+    const std::wstring target = path::Combine(root, L"m3cancel_dst");
+    RemoveTree(source);
+    RemoveTree(target);
+    CHECK(settings::EnsureDirectory(source));
+    CHECK(settings::EnsureDirectory(target));
+
+    std::string payload(2 * 1024 * 1024, 'x');   // 2MB：够大到"复制到一半"被打断
+    CHECK(WriteBytes(path::Combine(source, L"a.bin"), payload));
+    CHECK(WriteBytes(path::Combine(source, L"b.bin"), payload));
+
+    std::atomic<bool> cancelFlag{ false };
+    bool sawCancelled = false;
+    bool sawCopy = false;
+    copy::CopyCallbacks callbacks;
+    callbacks.onProgress = [&](const std::wstring&, long long bytes, long long) {
+        if (bytes > 0) {
+            cancelFlag.store(true);   // 第一次进度回调就"用户点了取消"
+        }
+    };
+    callbacks.onFileHandled = [&](const copy::FileReport& report) {
+        if (report.kind == copy::DecisionKind::Copy) {
+            sawCopy = true;
+        }
+        if (report.kind == copy::DecisionKind::Cancelled) {
+            sawCancelled = true;
+        }
+    };
+
+    copy::EngineParams params;
+    params.sourceRoot = source;
+    params.targetRoot = target;
+    params.userCancel = &cancelFlag;
+
+    copy::CopyOptions options;
+    options.compareContent = false;
+    const copy::EngineStats stats = copy::RunCopyEngine(params, options, callbacks);
+
+    CHECK(stats.cancelled);              // 结论是「被取消」而不是「失败」
+    CHECK(sawCancelled);                 // 被中断的那个文件 action=cancel（D38）
+    CHECK(!sawCopy);                     // 第一个文件就被打断，不该有"复制成功"
+    CHECK_INT(stats.success, 0);
+    CHECK(stats.failure >= 1);           // 计数与 C# 对齐：取消计入 failure
+    CHECK(stats.total == stats.success + stats.failure);
+    // CopyFileExW 收到 PROGRESS_CANCEL 后会**自己删掉**目标半成品；只有限速路径
+    // （手写 ReadFile/WriteFile）才会留下半成品（§17.4 说的是那种）。所以这里只断言
+    // "没有留下一个完整文件"，两种落盘方式都成立。
+    const std::wstring partial = path::Combine(target, L"a.bin");
+    if (path::FileExists(partial)) {
+        volume::FileStat stat;
+        CHECK(volume::StatFile(partial, stat));
+        CHECK(stat.size < static_cast<long long>(payload.size()));
+        std::printf("    [probe] 取消后留下了半成品：%lld / %d 字节\n", stat.size,
+                    static_cast<int>(payload.size()));
+    } else {
+        std::printf("    [probe] 取消后目标无残留（CopyFileExW 自行删除半成品）\n");
+    }
+
+    cancelFlag.store(false);
+    RemoveTree(source);
+    RemoveTree(target);
+}
+
+
+// M3：全局热键的判定是纯状态机，可以脱离键盘钩子单测（C# KeyboardHook 的 1:1）
+void TestHotkeySequence() {
+    Section("hotkeys: U→S→B 唤回窗口 / 3 秒内 5×ESC 退出");
+
+    app::HotkeySequence sequence;
+
+    // U→S→B 依次按下（不要求同时）
+    CHECK(sequence.Feed(0x55, 0) == app::HotkeyCommand::None);
+    CHECK(sequence.Feed(0x53, 50) == app::HotkeyCommand::None);
+    CHECK(sequence.Feed(0x42, 100) == app::HotkeyCommand::ShowWindow);
+
+    // 中间夹别的键不打断（C# 只把 U/S/B 入队）
+    sequence.Reset();
+    sequence.Feed(0x55, 0);
+    sequence.Feed(0x41, 10);   // A
+    sequence.Feed(0x53, 20);
+    CHECK(sequence.Feed(0x42, 30) == app::HotkeyCommand::ShowWindow);
+
+    // 顺序不对不触发
+    sequence.Reset();
+    sequence.Feed(0x55, 0);
+    sequence.Feed(0x42, 10);
+    CHECK(sequence.Feed(0x53, 20) == app::HotkeyCommand::None);
+
+    // 3 秒内连按 5 次 ESC → 退出
+    sequence.Reset();
+    CHECK(sequence.Feed(0x1B, 0) == app::HotkeyCommand::None);
+    CHECK(sequence.Feed(0x1B, 400) == app::HotkeyCommand::None);
+    CHECK(sequence.Feed(0x1B, 800) == app::HotkeyCommand::None);
+    CHECK(sequence.Feed(0x1B, 1200) == app::HotkeyCommand::None);
+    CHECK(sequence.Feed(0x1B, 1600) == app::HotkeyCommand::Exit);
+
+    // 超过 3 秒不触发（0/900/1800/2700/3600ms）
+    sequence.Reset();
+    for (unsigned long long at = 0; at <= 2700; at += 900) {
+        CHECK(sequence.Feed(0x1B, at) == app::HotkeyCommand::None);
+    }
+    CHECK(sequence.Feed(0x1B, 3600) == app::HotkeyCommand::None);
+
+    // 中途按了别的键 → ESC 计数清零
+    sequence.Reset();
+    sequence.Feed(0x1B, 0);
+    sequence.Feed(0x1B, 100);
+    sequence.Feed(0x1B, 200);
+    sequence.Feed(0x41, 300);
+    CHECK(sequence.Feed(0x1B, 400) == app::HotkeyCommand::None);
+    CHECK(sequence.Feed(0x1B, 500) == app::HotkeyCommand::None);
+
+    // 触发后清零：第 6 次不会立刻再退出
+    sequence.Reset();
+    for (unsigned long long at = 0; at <= 1600; at += 400) {
+        sequence.Feed(0x1B, at);
+    }
+    CHECK(sequence.Feed(0x1B, 2000) == app::HotkeyCommand::None);
+}
+
 int wmain(int argc, wchar_t** argv) {
     SetConsoleOutputCP(CP_UTF8);
 
@@ -2270,6 +2453,9 @@ int wmain(int argc, wchar_t** argv) {
     TestNameUtil(root);
     TestCounters();
     TestCopyEngine(root);
+    TestSettingsBridge();
+    TestEngineUserCancel(root);
+    TestHotkeySequence();
     TestUsbWatcher();
     TestLog(root);
 

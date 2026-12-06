@@ -67,6 +67,8 @@ if ($Tests) {
     $subsystem = 'CONSOLE'
     # M2-A：复制引擎（src\client\app\copy_engine.cpp）无 UI 依赖，测试直接链接
     $sources = $commonSources + @('src\client\app\copy_engine.cpp',
+                                 'src\client\app\settings_bridge.cpp',
+                                 'src\client\app\hotkeys.cpp',
                                  'src\client\app\usb_watcher.cpp',
                                  'src\tests\m1_tests.cpp')
     $libs = @('kernel32.lib', 'user32.lib', 'gdi32.lib', 'advapi32.lib', 'crypt32.lib',
@@ -76,9 +78,12 @@ if ($Tests) {
     $subsystem = 'WINDOWS'
     $sources = $commonSources + @(
         'src\client\app\copy_engine.cpp',
+        'src\client\app\settings_bridge.cpp',
         'src\client\app\headless.cpp',
+        'src\client\app\hotkeys.cpp',
         'src\client\app\main.cpp',
         'src\client\app\MainWindow.cpp',
+        'src\client\app\MainWindow.Backend.cpp',
         'src\client\app\usb_watcher.cpp'
     )
     $libs = @('user32.lib', 'gdi32.lib', 'comctl32.lib', 'shell32.lib', 'ole32.lib', 'uuid.lib',

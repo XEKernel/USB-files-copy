@@ -19,6 +19,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -225,7 +226,11 @@ struct Engine {
     }
 
     bool CancelDue() const {
-        return deadlineTick_ != 0 && GetTickCount64() >= deadlineTick_;
+        if (deadlineTick_ != 0 && GetTickCount64() >= deadlineTick_) {
+            return true;
+        }
+        // M3：GUI 的「取消复制」与 headless 的 --cancel-after 走同一批检查点
+        return params_.userCancel != nullptr && params_.userCancel->load(std::memory_order_relaxed);
     }
 
     // 取消检查点：已到截止时间就置 cancelled 并返回 true（调用方停止后续处理）

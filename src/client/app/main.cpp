@@ -24,11 +24,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE /*prevInstance*/, PWSTR /*comm
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     std::vector<std::wstring> args;
     int initialTab = 0;
+    bool startHidden = false;
     if (argv != nullptr) {
         for (int i = 1; i < argc; ++i) {
             const std::wstring arg = argv[i];
             args.push_back(arg);
-            if (arg.rfind(L"--tab=", 0) == 0) {
+            if (arg == L"--hidden") {
+                // 开机自启动（AutoStartHidden）用：直接进托盘
+                startHidden = true;
+            } else if (arg.rfind(L"--tab=", 0) == 0) {
                 initialTab = _wtoi(arg.c_str() + 6);
                 if (initialTab < 0) {
                     initialTab = 0;
@@ -66,6 +70,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE /*prevInstance*/, PWSTR /*comm
             CoUninitialize();
         }
         return 1;
+    }
+
+    if (startHidden) {
+        showCommand = SW_HIDE;
     }
 
     MainWindow* window = MainWindow::Create(instance, showCommand, initialTab);
