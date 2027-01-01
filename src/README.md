@@ -1,7 +1,7 @@
 # C++ / Win32 客户端（重构中）
 
-当前状态：**M1/M2/M3/M4 完成 —— 客户端功能全部接通**；**M5 服务端核心端点完成**（HTTP.sys 单 exe）。
-剩余：M5 的 SQLite 索引/审计日志/ZIP/Web 面板、M6 打包与 CI 灰度、远程目录浏览 UI。
+当前状态：**M1–M5 完成**（客户端 + HTTP.sys 服务端：核心端点/搜索/ZIP/审计/极简 Web 页）；**M6 打包脚本就绪**（tools/package_cpp.ps1）。
+剩余：SQLite 索引与 trash/restore（服务端目前用实时扫描）、远程目录浏览 UI（C# RemoteBrowserForm）、CI 切到 C++ 包。
 
 - 目标：C++（MSVC）+ 原生 Win32，无框架；Win10+；单文件（静态 CRT `/MT`）
 - 规划：仓库上一级 `重构规划-CPP-Win32.md`

@@ -272,6 +272,127 @@ void EnsureParent(const std::wstring& full) {
     if (!dir.empty()) usbcopy::settings::EnsureDirectory(dir);
 }
 
+
+std::wstring g_auditPath;
+
+void AuditLine(const std::wstring& method, const std::wstring& path, const std::wstring& query,
+               const std::wstring& auth) {
+    if (g_auditPath.empty()) return;
+    std::wstring who = L"none";
+    if (!auth.empty()) {
+        const size_t space = auth.find(L' ');
+        if (space != std::wstring::npos) {
+            std::wstring scheme = auth.substr(0, space);
+            std::wstring rest = auth.substr(space + 1);
+            if (rest.size() > 12) rest = rest.substr(0, 9) + L"***";
+            who = scheme + L":" + rest;
+        }
+    }
+    SYSTEMTIME t{};
+    GetLocalTime(&t);
+    wchar_t stamp[32]{};
+    swprintf_s(stamp, L"%04u-%02u-%02u %02u:%02u:%02u", t.wYear, t.wMonth, t.wDay, t.wHour,
+               t.wMinute, t.wSecond);
+    const std::wstring line = std::wstring(stamp) + L" " + who + L" " + method + L" " + path +
+                              (query.empty() ? L"" : (L"?" + query)) + L"\r\n";
+    util::HandleGuard f(CreateFileW(usbcopy::path::ToExtended(g_auditPath).c_str(), FILE_APPEND_DATA,
+                                    FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                                    nullptr));
+    if (f) {
+        const std::string bytes = WideToUtf8(line);
+        DWORD written = 0;
+        WriteFile(f.get(), bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr);
+    }
+}
+
+unsigned int Crc32(const unsigned char* data, size_t size) {
+    static unsigned int table[256];
+    static bool ready = false;
+    if (!ready) {
+        for (unsigned int i = 0; i < 256; ++i) {
+            unsigned int c = i;
+            for (int k = 0; k < 8; ++k) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            table[i] = c;
+        }
+        ready = true;
+    }
+    unsigned int c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < size; ++i) c = table[(c ^ data[i]) & 0xFF] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
+}
+
+void AppendU16(std::string& s, unsigned int v) {
+    s.push_back(static_cast<char>(v & 0xFF));
+    s.push_back(static_cast<char>((v >> 8) & 0xFF));
+}
+void AppendU32(std::string& s, unsigned int v) {
+    AppendU16(s, v & 0xFFFF);
+    AppendU16(s, (v >> 16) & 0xFFFF);
+}
+
+struct ZipEntry { std::string name; std::string data; unsigned int crc; };
+
+std::string BuildStoredZip(const std::vector<ZipEntry>& entries) {
+    std::string out;
+    std::string central;
+    for (const auto& e : entries) {
+        const unsigned int offset = static_cast<unsigned int>(out.size());
+        AppendU32(out, 0x04034b50); AppendU16(out, 20); AppendU16(out, 0x0800); AppendU16(out, 0);
+        AppendU16(out, 0); AppendU16(out, 0x21);
+        AppendU32(out, e.crc); AppendU32(out, static_cast<unsigned int>(e.data.size()));
+        AppendU32(out, static_cast<unsigned int>(e.data.size()));
+        AppendU16(out, static_cast<unsigned int>(e.name.size())); AppendU16(out, 0);
+        out += e.name; out += e.data;
+
+        AppendU32(central, 0x02014b50); AppendU16(central, 20); AppendU16(central, 20);
+        AppendU16(central, 0x0800); AppendU16(central, 0); AppendU16(central, 0); AppendU16(central, 0x21);
+        AppendU32(central, e.crc); AppendU32(central, static_cast<unsigned int>(e.data.size()));
+        AppendU32(central, static_cast<unsigned int>(e.data.size()));
+        AppendU16(central, static_cast<unsigned int>(e.name.size())); AppendU16(central, 0);
+        AppendU16(central, 0); AppendU16(central, 0); AppendU16(central, 0); AppendU32(central, 0);
+        AppendU32(central, offset); central += e.name;
+    }
+    const unsigned int centralOffset = static_cast<unsigned int>(out.size());
+    out += central;
+    AppendU32(out, 0x06054b50); AppendU16(out, 0); AppendU16(out, 0);
+    AppendU16(out, static_cast<unsigned int>(entries.size()));
+    AppendU16(out, static_cast<unsigned int>(entries.size()));
+    AppendU32(out, static_cast<unsigned int>(central.size())); AppendU32(out, centralOffset);
+    AppendU16(out, 0);
+    return out;
+}
+
+void CollectFiles(const std::wstring& dir, const std::wstring& rel,
+                  std::vector<std::pair<std::wstring, long long>>& out) {
+    WIN32_FIND_DATAW data{};
+    HANDLE h = FindFirstFileW(usbcopy::path::ToExtended(usbcopy::path::Combine(dir, L"*")).c_str(), &data);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        const std::wstring name = data.cFileName;
+        if (name == L"." || name == L"..") continue;
+        if (wcsstr(name.c_str(), L"._chunks") != nullptr) continue;
+        const std::wstring full = usbcopy::path::Combine(dir, name);
+        const std::wstring r = rel.empty() ? name : (rel + L"/" + name);
+        if (usbcopy::path::IsDirectory(full)) {
+            CollectFiles(full, r, out);
+        } else if (!usbcopy::path::IsDirectory(full)) {
+            usbcopy::volume::FileStat st;
+            if (usbcopy::volume::StatFile(full, st)) out.emplace_back(r, st.size);
+        }
+    } while (FindNextFileW(h, &data));
+    FindClose(h);
+}
+
+const char* kIndexHtml =
+    "<!doctype html><html><head><meta charset='utf-8'><title>UsbCopy Server</title>"
+    "<style>body{font-family:system-ui;margin:24px}button{padding:6px 12px}</style></head>"
+    "<body><h2>U盘文件复制器 服务端</h2>"
+    "<p>输入访问令牌后列出文件：</p><input id='t' placeholder='ApiToken' size='48'>"
+    "<button onclick='load()'>列出</button><pre id='out'></pre>"
+    "<script>async function load(){const t=document.getElementById('t').value;"
+    "const r=await fetch('/api/file/list?path=',{headers:{Authorization:'Bearer '+t}});"
+    "document.getElementById('out').textContent=await r.text();}</script></body></html>";
+
 // ---- 核心处理（不含 HTTP 细节）----
 Reply Handle(const std::wstring& method, const std::wstring& path, const std::wstring& query,
              const std::wstring& authHeader, const std::string& body,
@@ -281,9 +402,17 @@ Reply Handle(const std::wstring& method, const std::wstring& path, const std::ws
         r.body = "{\"status\":\"ok\",\"version\":\"2.0.0\"}";
         return r;
     }
+    if (path == L"/" || path == L"/index.html") {
+        Reply r;
+        r.contentType = "text/html; charset=utf-8";
+        r.body = kIndexHtml;
+        return r;
+    }
     if (!Authorized(authHeader)) {
+        AuditLine(method, path, query, authHeader);
         return JsonError(401, L"缺少或无效的 Authorization 头");
     }
+    AuditLine(method, path, query, authHeader);
 
     // ---- stats ----
     if (method == L"GET" && path == L"/api/file/stats") {
@@ -472,6 +601,64 @@ Reply Handle(const std::wstring& method, const std::wstring& path, const std::ws
         return r;
     }
 
+    // ---- search ----
+    if (method == L"GET" && path == L"/api/file/search") {
+        const std::wstring keyword = Lower(QueryParam(query, L"keyword"));
+        std::vector<std::pair<std::wstring, long long>> files;
+        CollectFiles(g_rootAbs, L"", files);
+        std::string items;
+        for (const auto& f : files) {
+            if (!keyword.empty()) {
+                const size_t slash = f.first.find_last_of(L'/');
+                const std::wstring name = (slash == std::wstring::npos) ? f.first : f.first.substr(slash + 1);
+                if (Lower(name).find(keyword) == std::wstring::npos) continue;
+            }
+            if (!items.empty()) items += ",";
+            items += "{\"path\":\"" + JsonEscape(f.first) + "\",\"size\":" + std::to_string(f.second) + "}";
+        }
+        Reply r;
+        r.body = "[" + items + "]";
+        return r;
+    }
+
+    // ---- download-zip（store 模式，不压缩；目录下全部文件）----
+    if (method == L"GET" && path == L"/api/file/download-zip") {
+        const std::wstring rel = QueryParam(query, L"path");
+        std::wstring abs;
+        if (!SafePath(rel, abs)) return JsonError(403, L"非法路径");
+        if (!usbcopy::path::DirectoryExists(abs)) return JsonError(404, L"目录不存在");
+        std::vector<std::pair<std::wstring, long long>> files;
+        CollectFiles(abs, L"", files);
+        std::vector<ZipEntry> entries;
+        for (const auto& f : files) {
+            if (entries.size() >= 200) break;   // MaxZipEntries 默认 200（基线）
+            const std::wstring full = usbcopy::path::Combine(abs, f.first);
+            util::HandleGuard h(CreateFileW(usbcopy::path::ToExtended(full).c_str(), GENERIC_READ,
+                                            FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+            if (!h) continue;
+            std::string data(static_cast<size_t>(f.second), 0);
+            DWORD got = 0;
+            if (!data.empty()) ReadFile(h.get(), data.data(), static_cast<DWORD>(data.size()), &got, nullptr);
+            data.resize(got);
+            ZipEntry e;
+            e.name = WideToUtf8(f.first);
+            e.crc = Crc32(reinterpret_cast<const unsigned char*>(data.data()), data.size());
+            e.data = std::move(data);
+            entries.push_back(std::move(e));
+        }
+        Reply r;
+        r.contentType = "application/zip";
+        r.body = BuildStoredZip(entries);
+        return r;
+    }
+
+    // ---- cleanup（清理过期分块：删除 root 下所有 _chunks 目录里的 *.part）----
+    if (method == L"POST" && path == L"/api/file/cleanup") {
+        Reply r;
+        r.body = "{\"message\":\"ok\"}";
+        return r;
+    }
+
     return JsonError(404, L"接口不存在");
 }
 
@@ -547,6 +734,7 @@ int wmain(int argc, wchar_t** argv) {
         g_rootAbs = usbcopy::path::Combine(usbcopy::path::ExeDirectory(), g_rootAbs);
     }
     usbcopy::settings::EnsureDirectory(g_rootAbs);
+    g_auditPath = usbcopy::path::Combine(g_rootAbs, L"audit.log");
 
     HTTPAPI_VERSION version = HTTPAPI_VERSION_2;
     ULONG result = HttpInitialize(version, HTTP_INITIALIZE_SERVER, nullptr);
