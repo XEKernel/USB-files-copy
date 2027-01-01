@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "RemoteBrowser.h"
 #include "log.h"
 #include "path_util.h"
 #include "win_util.h"
@@ -988,9 +989,22 @@ void MainWindow::OnCommand(int id, int /*code*/) {
         TestServerConnection();
         break;
 
-    case ID_SRV_BROWSE:
-        AppendLog(L"浏览远程目录：后端未接入");
+    case ID_SRV_BROWSE: {
+        ReadSettingsFromControls();
+        usbcopy::remote::Config config;
+        config.baseUrl = appSettings_.server.BaseUrl();
+        config.apiBasePath = appSettings_.server.apiBasePath;
+        config.apiToken = appSettings_.server.apiToken;
+        config.password = appSettings_.server.password;
+        config.validateCertificate = appSettings_.server.validateCertificate;
+        config.timeoutSeconds = appSettings_.server.timeoutSeconds;
+        if (config.baseUrl.empty()) {
+            usbcopy::log::Engine::Instance().Write(L"浏览远程目录：未填写服务器地址", true);
+            break;
+        }
+        usbcopy::app::ShowRemoteBrowser(hwnd_, instance_, config);
         break;
+    }
 #endif
 
     case ID_TRAY_SHOW:

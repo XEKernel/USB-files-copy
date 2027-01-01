@@ -111,6 +111,7 @@ if ($Server) {
     $libs = @('user32.lib', 'gdi32.lib', 'comctl32.lib', 'shell32.lib', 'ole32.lib', 'uuid.lib',
               'comdlg32.lib', 'advapi32.lib', 'crypt32.lib')
     if (-not $Lite) { $libs += 'winhttp.lib' }   # M4：服务器上传（单机版不链接、不编译上传代码）
+    if (-not $Lite) { $sources += 'src\client\app\RemoteBrowser.cpp' }   # M4 远程浏览窗口（单机版不编译）
 }
 
 # ---- 编译 ----
