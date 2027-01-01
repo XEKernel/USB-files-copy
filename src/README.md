@@ -2,7 +2,10 @@
 
 当前状态：**M1–M6 完成** —— 客户端 + HTTP.sys 服务端 + 三产物打包（`tools/package_cpp.ps1`）全部接通。
 服务端含核心端点 / 搜索 / 回收站 / ZIP / 审计 / 极简 Web 页，**SQLite 文件索引已接入**（`fileindex.db`，启动后台重建 + 增删改增量同步，见下文「服务端文件索引」）。
-剩余：仅 GitHub Actions 上的 `cpp` job 尚未在本地验证。
+CI：`.github/workflows/build.yml` 在 `main` 与 `cpp-rewrite` 分支都会触发；`cpp` job（windows-latest + MSVC，
+构建五变体 → 跑两套单测 → 打包 → 上传 `UsbCopy-cpp-1.8.0` artifact）已在 GitHub Actions 上**实跑通过**
+（run 53076095769，2027-01-01）；`.NET` 的 `build` 发布 job 只在 `main` 上跑。
+<small>（工作流里的 `build` job 带 `if: github.ref_name == 'main'`，所以 `cpp-rewrite` 的推送只跑 `cpp` job，不会触发 Release 发布。）</small>
 
 - 目标：C++（MSVC）+ 原生 Win32，无框架；Win10+；单文件（静态 CRT `/MT`）
 - 规划：仓库上一级 `重构规划-CPP-Win32.md`
