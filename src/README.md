@@ -6,7 +6,7 @@ CI：`.github/workflows/build.yml` 在 `main` 推送时触发 `cpp` job（**全�
 MSVC 环境由 runner 自带的 VS DevShell 初始化）：构建五变体 → 跑两套单测 → 打包 →
 上传 `UsbCopy-cpp-1.8.0` artifact 并**发布 GitHub Release `v1.8.0`**。
 旧版 .NET 的 `build` job 改为仅 `workflow_dispatch` 手动触发（不再随 main 推送自动发布）。
-分支 `cpp-rewrite` 上的 CI 实跑记录：run 53076095769（2027-01-01，3m41s，全绿）。
+重构分支 `cpp-rewrite` 上的 CI 实跑记录（该分支已合并并删除）：run 53076095769（2027-01-01，3m41s，全绿）。
 
 - 目标：C++（MSVC）+ 原生 Win32，无框架；Win10+；单文件（静态 CRT `/MT`）
 - 规划：仓库上一级 `重构规划-CPP-Win32.md`
