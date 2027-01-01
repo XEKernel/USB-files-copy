@@ -10,9 +10,13 @@
 //  Win32 调用集中在这里，业务代码（headless / copy_engine）不直接碰
 //  GetVolumeInformationW / GetFileAttributesExW（硬约束 4）。
 //
-//  A1 待真机验证：C# 用 WMI `Win32_LogicalDisk.VolumeSerialNumber`（不做格式化），
-//  C++ 用 `GetVolumeInformationW` 的 dwVolumeSerialNumber 按 `%08X`（大写补零）。
-//  若真机不等，**只改 FormatSerial 一处**（基线 §5）。
+//  A1 已确认（2027-01-01，基线 §5）：WMI 的 `VolumeSerialNumber` 与 `%08X` 逐字符一致，
+//  且保留前导零（FAT32 VHD 实测 0x0499E9E2 → "0499E9E2"）。C++ 用 `GetVolumeInformationW`
+//  的 dwVolumeSerialNumber 按 `%08X`（大写补零）。若将来发现不等，**只改 FormatSerial 一处**。
+//
+//  测试开关：`IsRemovableDrive` 在定义了 `USBCopy_TEST_FIXED_DRIVE` 的测试构建里，
+//  会把环境变量 `USBCOPY_TEST_REMOVABLE` 点名的那个固定盘（VHD）当成可移动盘 ——
+//  用来模拟 U 盘跑全流程，生产构建不定义该宏、不读该变量（见 tools/vhd_sim/vhd.py）。
 // ============================================================================
 
 #include <windows.h>

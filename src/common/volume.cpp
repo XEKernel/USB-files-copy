@@ -1,6 +1,7 @@
 #include "volume.h"
 
 #include <algorithm>
+#include <cwchar>
 #include <cwctype>
 #include <string>
 
@@ -130,7 +131,26 @@ bool IsRemovableDrive(const std::wstring& root) {
     if (normalized.empty()) {
         return false;
     }
-    return GetDriveTypeW(normalized.c_str()) == DRIVE_REMOVABLE;
+    if (GetDriveTypeW(normalized.c_str()) == DRIVE_REMOVABLE) {
+        return true;
+    }
+#if defined(USBCopy_TEST_FIXED_DRIVE)
+    // ---- 测试专用（build.ps1 -TestDrive，生产构建不定义此宏）----
+    // 目的：用挂载的 VHD 模拟 U 盘跑全流程（设备事件 / 自动复制 / 反向 / 白名单），
+    // 避免为了验证反复插拔真 U 盘。VHD 的 GetDriveTypeW 是 DRIVE_FIXED。
+    // 只有环境变量 USBCOPY_TEST_REMOVABLE 显式点名的那个盘根才会被放行，
+    // 避免把本机 C:/D: 误判成可移动盘。
+    if (GetDriveTypeW(normalized.c_str()) == DRIVE_FIXED) {
+        wchar_t env[64]{};
+        if (GetEnvironmentVariableW(L"USBCOPY_TEST_REMOVABLE", env, 64) > 0) {
+            const std::wstring wanted = NormalizeRoot(env);
+            if (!wanted.empty() && _wcsicmp(wanted.c_str(), normalized.c_str()) == 0) {
+                return true;
+            }
+        }
+    }
+#endif
+    return false;
 }
 
 bool IsDriveReady(const std::wstring& root) {

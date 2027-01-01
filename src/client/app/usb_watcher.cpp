@@ -127,7 +127,8 @@ std::vector<std::wstring> UsbWatcher::Snapshot() const {
         }
         const wchar_t letter = static_cast<wchar_t>(L'A' + bit);
         const std::wstring root = DriveRootOf(letter);
-        if (GetDriveTypeW(root.c_str()) != DRIVE_REMOVABLE) {
+        // 统一走 volume::IsRemovableDrive（唯一判据；测试构建的 VHD 模拟也在这里放行）
+        if (!volume::IsRemovableDrive(root)) {
             continue;
         }
         // 快照**不要求就绪**：开机早期卷可能还在挂载（与 C# GetPresentRemovableDriveNames 一致）

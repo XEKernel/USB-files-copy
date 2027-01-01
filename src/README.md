@@ -22,7 +22,21 @@
 .\build.ps1 -Tests -Lite    # 单机版测试 → out\bin\release-tests-lite\（793 项，验 server 裁剪）
 .\build.ps1 -Tests -Run     # 构建并直接跑测试
 .\build.ps1 -Lite -Run      # 构建并启动
+.\build.ps1 -TestDrive     # 测试专用：允许把 USBCOPY_TEST_REMOVABLE 指定的固定盘当可移动盘
 ```
+
+**没有真 U 盘时怎么验证**（避免反复插拔磨损 U 盘，2027-01-01 起）：
+
+```powershell
+python tools\vhd_sim\vhd.py create            # 64MB FAT32 VHD 挂到 Z:（diskpart，需管理员）
+$env:USBCOPY_TEST_REMOVABLE = "Z:\"
+.\out\bin\release-testdrive\UsbCopy.exe      # 启动补扫 / 插拔事件都会认这块盘
+python tools\vhd_sim\vhd.py detach            # 模拟拔盘 → 再 attach 模拟插入
+```
+
+VHD 的 `GetDriveTypeW` 是 `DRIVE_FIXED`，所以**只有** `-TestDrive` 构建才认它
+（宏 `USBCopy_TEST_FIXED_DRIVE`，且必须由环境变量点名，不会误把 C:/D: 当 U 盘）。
+生产构建完全不读该变量。模拟盘替代不了的两件事：真实 U 盘的 FAT mtime 粒度、硬件级拔盘。
 
 测试程序支持只读探针模式（跨语言比对用）：
 

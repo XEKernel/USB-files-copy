@@ -6,6 +6,7 @@
 #    .\build.ps1 -Config debug   # 调试版（/Od /Zi + PDB）
 #    .\build.ps1 -Tests          # M1 公共库测试（控制台 m1_tests.exe）
 #    .\build.ps1 -Lite -Run      # 构建后启动
+#    .\build.ps1 -TestDrive     # 测试专用：允许把 USBCOPY_TEST_REMOVABLE 指定的固定盘当可移动盘（VHD 模拟 U 盘）
 #  依赖：..\toolchain\env.ps1（本机无 Windows SDK，用 NuGet 解压包；可用
 #        USBCOPY_TOOLCHAIN 环境变量指定其他工具链目录）
 # ============================================================================
@@ -13,7 +14,8 @@ param(
     [ValidateSet('release', 'debug')][string]$Config = 'release',
     [switch]$Lite,
     [switch]$Tests,
-    [switch]$Run
+    [switch]$Run,
+    [switch]$TestDrive
 )
 
 $ErrorActionPreference = 'Stop'
@@ -29,7 +31,7 @@ if (-not (Test-Path $envScript)) {
 . $envScript
 
 # ---- 输出目录 ----
-$suffix = if ($Tests -and $Lite) { '-tests-lite' } elseif ($Tests) { '-tests' } elseif ($Lite) { '-lite' } else { '' }
+$suffix = if ($Tests -and $Lite) { '-tests-lite' } elseif ($Tests) { '-tests' } elseif ($Lite) { '-lite' } elseif ($TestDrive) { '-testdrive' } else { '' }
 $objDir = Join-Path $root "out\obj\$Config$suffix"
 $binDir = Join-Path $root "out\bin\$Config$suffix"
 New-Item -ItemType Directory -Force -Path $objDir, $binDir | Out-Null
@@ -46,6 +48,7 @@ if ($Config -eq 'debug') {
     $cxxFlags += @('/O2', '/GL')
 }
 if ($Lite) { $cxxFlags += '/DLOCAL_ONLY' }
+if ($TestDrive) { $cxxFlags += '/DUSBCopy_TEST_FIXED_DRIVE' }   # 仅测试：VHD 模拟 U 盘（见 volume.cpp）
 
 # ---- 源文件 ----
 $commonSources = @(
