@@ -23,13 +23,18 @@ $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 
 # ---- 工具链 ----
+# 本机没有独立 Windows SDK → 用 ..\toolchain\env.ps1（NuGet 解压包）；
+# CI（windows-latest / msvc-dev-cmd）已有 INCLUDE/LIB，跳过该脚本直接用现成环境。
 $toolchain = $env:USBCOPY_TOOLCHAIN
 if (-not $toolchain) { $toolchain = Join-Path (Split-Path $root -Parent) 'toolchain' }
 $envScript = Join-Path $toolchain 'env.ps1'
-if (-not (Test-Path $envScript)) {
+if (Test-Path $envScript) {
+    . $envScript
+} elseif ($env:INCLUDE -and $env:LIB) {
+    Write-Host '[OK] 使用现有 MSVC 环境（无 toolchain/env.ps1）'
+} else {
     throw "找不到工具链环境脚本：$envScript（可用 USBCOPY_TOOLCHAIN 指定）"
 }
-. $envScript
 
 # ---- 输出目录 ----
 $suffix = if ($Server) { '-server' } elseif ($Tests -and $Lite) { '-tests-lite' } elseif ($Tests) { '-tests' } elseif ($Lite) { '-lite' } elseif ($TestDrive) { '-testdrive' } else { '' }

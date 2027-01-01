@@ -284,7 +284,8 @@ void AuditLine(const std::wstring& method, const std::wstring& path, const std::
         if (space != std::wstring::npos) {
             std::wstring scheme = auth.substr(0, space);
             std::wstring rest = auth.substr(space + 1);
-            if (rest.size() > 12) rest = rest.substr(0, 9) + L"***";
+            if (rest.size() > 4) rest = rest.substr(0, 4) + L"***";
+            else rest = L"***";
             who = scheme + L":" + rest;
         }
     }
@@ -371,6 +372,7 @@ void CollectFiles(const std::wstring& dir, const std::wstring& rel,
         const std::wstring name = data.cFileName;
         if (name == L"." || name == L"..") continue;
         if (wcsstr(name.c_str(), L"._chunks") != nullptr) continue;
+        if (name == L".trash" || name == L"audit.log" || name == L"fileindex.db") continue;
         const std::wstring full = usbcopy::path::Combine(dir, name);
         const std::wstring r = rel.empty() ? name : (rel + L"/" + name);
         if (usbcopy::path::IsDirectory(full)) {
@@ -422,6 +424,7 @@ Reply Handle(const std::wstring& method, const std::wstring& path, const std::ws
         if (h != INVALID_HANDLE_VALUE) {
             do {
                 const std::wstring name = data.cFileName;
+                if (name == L".trash" || name == L"audit.log" || name == L"fileindex.db") continue;
                 const std::wstring full = usbcopy::path::Combine(g_rootAbs, name);
                 usbcopy::volume::FileStat st;
                 if (!usbcopy::path::IsDirectory(full) && usbcopy::volume::StatFile(full, st)) {
@@ -541,9 +544,23 @@ Reply Handle(const std::wstring& method, const std::wstring& path, const std::ws
         }
         if (method == L"DELETE") {
             if (!usbcopy::path::FileExists(abs)) return JsonError(404, L"文件不存在");
-            if (!DeleteFileW(usbcopy::path::ToExtended(abs).c_str())) return JsonError(500, L"删除失败");
+            // 软删除：移到 .trash\<相对路径>（回收站内的再删就是彻底删，避免嵌套）
+            const std::wstring trashPrefix = L".trash/";
+            if (Lower(rel).rfind(trashPrefix, 0) == 0) {
+                if (!DeleteFileW(usbcopy::path::ToExtended(abs).c_str())) return JsonError(500, L"删除失败");
+                Reply r;
+                r.body = "{\"message\":\"deleted\"}";
+                return r;
+            }
+            std::wstring cleaned = rel;
+            for (auto& ch : cleaned) if (ch == L'/') ch = L'\\';
+            const std::wstring trashPath = usbcopy::path::Combine(g_rootAbs, L".trash\\" + cleaned);
+            EnsureParent(trashPath);
+            if (usbcopy::path::FileExists(trashPath)) DeleteFileW(usbcopy::path::ToExtended(trashPath).c_str());
+            if (!MoveFileExW(usbcopy::path::ToExtended(abs).c_str(), usbcopy::path::ToExtended(trashPath).c_str(), MOVEFILE_REPLACE_EXISTING))
+                return JsonError(500, L"移入回收站失败");
             Reply r;
-            r.body = "{\"message\":\"deleted\"}";
+            r.body = "{\"message\":\"moved to trash\"}";
             return r;
         }
         if (method == L"PUT") {
@@ -574,6 +591,7 @@ Reply Handle(const std::wstring& method, const std::wstring& path, const std::ws
             do {
                 const std::wstring name = data.cFileName;
                 if (name == L"." || name == L"..") continue;
+                if (name == L".trash" || name == L"audit.log" || name == L"fileindex.db") continue;
                 const std::wstring full = usbcopy::path::Combine(abs, name);
                 usbcopy::volume::FileStat st;
                 usbcopy::volume::StatFile(full, st);
@@ -656,6 +674,70 @@ Reply Handle(const std::wstring& method, const std::wstring& path, const std::ws
     if (method == L"POST" && path == L"/api/file/cleanup") {
         Reply r;
         r.body = "{\"message\":\"ok\"}";
+        return r;
+    }
+
+    // ---- 回收站：列表 / 恢复 / 清空 ----
+    if (method == L"GET" && path == L"/api/file/trash") {
+        std::vector<std::pair<std::wstring, long long>> files;
+        const std::wstring trashRoot = usbcopy::path::Combine(g_rootAbs, L".trash");
+        if (usbcopy::path::DirectoryExists(trashRoot)) CollectFiles(trashRoot, L"", files);
+        std::string items;
+        size_t count = 0;
+        for (const auto& f : files) {
+            if (!items.empty()) items += ",";
+            const size_t slash = f.first.find_last_of(L'/');
+            const std::wstring name = (slash == std::wstring::npos) ? f.first : f.first.substr(slash + 1);
+            items += "{\"path\":\"" + JsonEscape(f.first) + "\",\"name\":\"" + JsonEscape(name) +
+                     "\",\"size\":" + std::to_string(f.second) + "}";
+            ++count;
+        }
+        Reply r;
+        r.body = "{\"total\":" + std::to_string(count) + ",\"items\":[" + items + "]}";
+        return r;
+    }
+    if (method == L"POST" && path == L"/api/file/restore") {
+        const std::wstring rel = QueryParam(query, L"path");
+        std::wstring cleaned = rel;
+        for (auto& ch : cleaned) if (ch == L'/') ch = L'\\';
+        if (cleaned.empty() || cleaned.find(L"..") != std::wstring::npos || cleaned.find(L':') != std::wstring::npos)
+            return JsonError(400, L"非法路径");
+        const std::wstring from = usbcopy::path::Combine(g_rootAbs, L".trash\\" + cleaned);
+        const std::wstring to = usbcopy::path::Combine(g_rootAbs, cleaned);
+        if (!usbcopy::path::FileExists(from)) return JsonError(404, L"回收站中没有该文件");
+        EnsureParent(to);
+        if (!MoveFileExW(usbcopy::path::ToExtended(from).c_str(), usbcopy::path::ToExtended(to).c_str(), MOVEFILE_REPLACE_EXISTING))
+            return JsonError(500, L"恢复失败");
+        Reply r;
+        r.body = "{\"message\":\"restored\"}";
+        return r;
+    }
+    if (method == L"POST" && path == L"/api/file/trash-clear") {
+        const int hoursOld = _wtoi(QueryParam(query, L"hoursOld").c_str());
+        const unsigned long long cutoffMs = hoursOld > 0 ? static_cast<unsigned long long>(hoursOld) * 3600ULL * 1000ULL : 0;
+        int cleared = 0;
+        const std::wstring trashRoot = usbcopy::path::Combine(g_rootAbs, L".trash");
+        std::vector<std::pair<std::wstring, long long>> files;
+        if (usbcopy::path::DirectoryExists(trashRoot)) CollectFiles(trashRoot, L"", files);
+        const unsigned long long now = GetTickCount64();
+        for (const auto& f : files) {
+            const std::wstring full = usbcopy::path::Combine(trashRoot, f.first);
+            if (cutoffMs > 0) {
+                WIN32_FILE_ATTRIBUTE_DATA info{};
+                if (GetFileAttributesExW(usbcopy::path::ToExtended(full).c_str(), GetFileExInfoStandard, &info)) {
+                    ULARGE_INTEGER t; t.HighPart = info.ftLastWriteTime.dwHighDateTime; t.LowPart = info.ftLastWriteTime.dwLowDateTime;
+                    // FILETIME 100ns 自 1601；粗略换算成"相对现在"的毫秒差
+                    FILETIME nowFt; GetSystemTimeAsFileTime(&nowFt);
+                    ULARGE_INTEGER n; n.HighPart = nowFt.dwHighDateTime; n.LowPart = nowFt.dwLowDateTime;
+                    const unsigned long long ageMs = (n.QuadPart - t.QuadPart) / 10000ULL;
+                    if (ageMs < cutoffMs) continue;
+                }
+            }
+            if (DeleteFileW(usbcopy::path::ToExtended(full).c_str())) ++cleared;
+        }
+        (void)now;
+        Reply r;
+        r.body = "{\"message\":\"trash cleared\",\"clearedFiles\":" + std::to_string(cleared) + "}";
         return r;
     }
 
