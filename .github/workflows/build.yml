@@ -2,7 +2,7 @@ name: Build and Release
 
 on:
   push:
-    branches: [main, cpp-rewrite]
+    branches: [main]
     paths-ignore:
       # 文档修改不触发
       - '**.md'
@@ -11,21 +11,25 @@ on:
       - 'docs/**'
   workflow_dispatch:
 
+env:
+  # C++ 重构版版本号（决定 Release 标签 v<ver>、zip 名与 artifact 名）
+  CPP_VERSION: 1.8.0
+
 jobs:
+  # ==================== 旧版 .NET（仅手动触发：保留可构建能力，不再随 main 自动发布） ====================
   build:
-    # C#/.NET 发布任务只在 main 上跑；cpp-rewrite 分支只跑下面的 cpp job
-    if: github.ref_name == 'main'
+    if: github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     permissions:
       contents: write
 
     steps:
     - name: 检出代码
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     # ==================== .NET Framework 4.7.2 (客户端) ====================
     - name: 安装 MSBuild
-      uses: microsoft/setup-msbuild@v2
+      uses: microsoft/setup-msbuild@v3
 
     - name: 下载 NuGet CLI 并还原包
       shell: pwsh
@@ -57,7 +61,7 @@ jobs:
 
     # ==================== .NET 8 服务端 (多平台) ====================
     - name: 安装 .NET 8 SDK
-      uses: actions/setup-dotnet@v4
+      uses: actions/setup-dotnet@v6
       with:
         dotnet-version: 8.0.x
 
@@ -94,83 +98,55 @@ jobs:
 
     # ==================== 上传产物 ====================
     - name: 上传 ZIP 到 Artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: USB-Files-Copy-v${{ steps.version.outputs.ver }}
         path: USB-Files-Copy-v${{ steps.version.outputs.ver }}.zip
 
-    # ==================== 发布到 Releases ====================
+    # ==================== 发布到 GitHub Releases（旧版 .NET，仅手动触发时） ====================
     - name: 发布到 GitHub Releases
-      uses: softprops/action-gh-release@v2
+      uses: softprops/action-gh-release@v3
       with:
         tag_name: v${{ steps.version.outputs.ver }}
         name: "v${{ steps.version.outputs.ver }}"
         body: |
-          ## U盘文件复制器 v${{ steps.version.outputs.ver }}
+          ## U盘文件复制器 v${{ steps.version.outputs.ver }}（旧版 .NET）
 
           **构建时间**: ${{ steps.version.outputs.ts }}
           **提交**: ${{ github.sha }}
 
-          ### 压缩包内容
-          ```
-          USB-Files-Copy-v${{ steps.version.outputs.ver }}.zip
-          ├── Client/          # Windows 客户端（完整版，支持连接服务器）
-          ├── Client-Local/    # Windows 客户端（单机版，不支持服务器连接）
-          └── Server/          # ASP.NET Core 服务端
-              ├── win-x64/     # Windows x64
-              ├── linux-x64/   # Linux x64
-              └── osx-x64/     # macOS x64
-          ```
-
-          ### 部署说明
-
-          **客户端（两个版本按需选择）**：
-
-          - `Client/` — **完整版**：可保存到本地目录，也可上传到服务端（需配置服务器地址与令牌）
-          - `Client-Local/` — **单机版**：仅保存到本地/移动硬盘，界面中没有服务器配置，
-            编译期即不含上传相关代码，适合只需本地备份、或不允许程序外联的场景
-
-          解压对应文件夹，运行其中的 exe 即可（无需安装）。
-
-          **服务端**: 选择对应平台目录，先安装 [.NET 8 Runtime](https://dotnet.microsoft.com/download/dotnet/8.0)，然后运行：
-          ```bash
-          # Windows
-          cd Server/win-x64 && U盘文件复制.Server.exe
-
-          # Linux/macOS
-          cd Server/linux-x64 && ./U盘文件复制.Server
-          ```
-          默认监听 `http://localhost:5000`，Web 管理面板直接浏览器访问。
-
-          ### ⚠️ 首次部署必读（服务端）
-
-          出于安全考虑，发布包内**不包含 `appsettings.json`**（避免访问令牌被公开）。首次运行前：
-
-          ```bash
-          # 1. 复制示例配置
-          cp appsettings.Example.json appsettings.json
-
-          # 2. 生成随机令牌并填入 FileStorage:AllowedTokens
-          openssl rand -hex 24
-          ```
-
-          未配置令牌时服务端会拒绝启动并打印提示。
-          建议改用环境变量注入，避免令牌落盘：`FileStorage__AllowedTokens__0=<你的令牌>`
+          这是旧版 .NET（WinForms + ASP.NET Core）构建；当前推荐版本见最新 Release（C++/Win32 重构版）。
         draft: false
         prerelease: false
         files: USB-Files-Copy-v${{ steps.version.outputs.ver }}.zip
 
-  # ==================== C++/Win32 重构版（三产物：客户端/单机版/服务端） ====================
+  # ==================== C++/Win32 重构版（三产物：客户端/单机版/服务端，Node 24 Actions） ====================
   cpp:
     runs-on: windows-latest
+    permissions:
+      contents: write
+
     steps:
     - name: 检出代码
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
-    - name: 配置 MSVC 环境
-      uses: ilammy/msvc-dev-cmd@v1
-      with:
-        arch: x64
+    - name: 配置 MSVC 环境（runner 自带 VS DevShell → 写入 GITHUB_ENV）
+      shell: pwsh
+      run: |
+        $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+        if (-not (Test-Path $vswhere)) { throw "找不到 vswhere.exe" }
+        $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        if (-not $vs) { throw "找不到带 MSVC 工具集的 Visual Studio" }
+        Import-Module (Join-Path $vs "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+        Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64"
+        # rc.exe 在 SDK 的 bin\<ver>\x64 下；确保在 PATH 中
+        $sdkBin = Join-Path $env:WindowsSdkDir "bin\$env:WindowsSDKVersion\x64"
+        if (Test-Path (Join-Path $sdkBin "rc.exe")) { $env:PATH = "$sdkBin;$env:PATH" }
+        if (-not $env:INCLUDE -or -not $env:LIB) { throw "MSVC 环境未就绪（INCLUDE/LIB 为空）" }
+        "INCLUDE=$env:INCLUDE" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+        "LIB=$env:LIB" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+        "PATH=$env:PATH" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+        Write-Host "VS=$vs  INCLUDE=$($env:INCLUDE.Length) chars"
 
     - name: 构建（完整版 / 单机版 / 服务端 / 测试）
       shell: pwsh
@@ -192,10 +168,22 @@ jobs:
     - name: 打包三产物
       shell: pwsh
       run: |
-        .\tools\package_cpp.ps1
+        .\tools\package_cpp.ps1 -Version $env:CPP_VERSION
 
     - name: 上传 C++ 打包产物
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
-        name: UsbCopy-cpp-1.8.0
-        path: dist/UsbCopy-cpp-1.8.0.zip
+        name: UsbCopy-cpp-${{ env.CPP_VERSION }}
+        path: dist/UsbCopy-cpp-${{ env.CPP_VERSION }}.zip
+
+    - name: 发布 GitHub Release（C++/Win32 重构版）
+      if: github.ref == 'refs/heads/main'
+      uses: softprops/action-gh-release@v3
+      with:
+        tag_name: v${{ env.CPP_VERSION }}
+        name: v${{ env.CPP_VERSION }} — C++/Win32 重构版
+        body_path: .github/release-notes/v${{ env.CPP_VERSION }}.md
+        files: dist/UsbCopy-cpp-${{ env.CPP_VERSION }}.zip
+        draft: false
+        prerelease: false
+        make_latest: 'true'

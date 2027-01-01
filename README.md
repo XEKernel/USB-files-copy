@@ -1,14 +1,18 @@
 # U盘文件复制器
 
-![.NET Framework 4.7.2](https://img.shields.io/badge/Client-.NET%20Framework%204.7.2-blue)
-![.NET 8](https://img.shields.io/badge/Server-.NET%208-purple)
+![C++/Win32](https://img.shields.io/badge/Runtime-C%2B%2B%20%2F%20Win32-blue)
+![Windows 10+](https://img.shields.io/badge/Platform-Windows%2010%2B-lightgrey)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
 
 > [!IMPORTANT]
-> **本项目已列入重构计划（进行中）** —— 早期代码由 AI 快速堆叠而成，缺少模块边界与约束，维护成本较高。
-> 当前按模块逐个清理，主干分支可能处于半改状态。
-> **请优先使用 [Releases](https://github.com/XEKernel/USB-files-copy/releases) 中的构建**，而不是直接编译 main。
+> **C++/Win32 重构已完成（v1.8.0）** —— 当前发行版为纯 C++/Win32 重写的三产物
+> （`UsbCopy.exe` 完整版 / `UsbCopyLite.exe` 单机版 / `UsbCopyServer.exe` 服务端，均为单 exe、无 .NET 依赖）。
+> 请从 [Releases](https://github.com/XEKernel/USB-files-copy/releases) 下载最新构建；
+> 重构版的构建、验证与设计说明见 [`src/README.md`](src/README.md)。
+>
+> 旧版 .NET 实现（v1.7.2.0 及之前）仍保留在 `Client/`、`Server/` 目录中，可在 Actions 里手动触发
+> `Build and Release` 构建，但不再作为默认发行版。
 
 
 U盘文件自动备份工具，支持本地存储和远程服务器双模式，配备 Web 管理面板和远程目录浏览功能。
@@ -72,6 +76,21 @@ U盘文件自动备份工具，支持本地存储和远程服务器双模式，�
 > 服务端文件索引（`<root>\fileindex.db`，SQLite）使用 Windows 10+ 自带的 `winsqlite3.dll`，
 > 不随包分发第三方文件；服务端其余行为与旧 .NET 服务端协议对齐（`search` 响应为
 > `{total,page,pageSize,items}`，`stats` 同时保留新旧字段）。
+
+## C++/Win32 重构版（v1.8.0，当前发行版）
+
+| 产物 | 文件 | 说明 |
+|---|---|---|
+| 完整版客户端 | `Client/UsbCopy.exe` | 本地备份 + 上传到服务器（WinHTTP，整文件 / 分块续传） |
+| 单机版客户端 | `Client-Local/UsbCopyLite.exe` | 仅本地/移动硬盘备份；编译期移除服务器与上传代码 |
+| 服务端 | `Server/UsbCopyServer.exe` | HTTP.sys 单 exe；配置 `server.json`（`port` / `root` / `tokens`） |
+
+- 运行时：**Windows 10+ x64**，无 .NET / VC 运行库依赖（服务端额外用到系统自带的 `winsqlite3.dll`）
+- 快速开始：解压 `UsbCopy-cpp-<版本>.zip` → 客户端直接运行 exe；
+  服务端以管理员身份运行 `UsbCopyServer.exe --port 5088 --root Storage --token <令牌>`，
+  Web 首页 `http://localhost:5088/`
+- 配置：客户端 `settings.json`（可一次性导入旧版 `settings.xml`）；令牌/密码与旧版同为 DPAPI 密文
+- 详细构建、验证、设计说明与已知限制：[`src/README.md`](src/README.md)
 
 ## 核心功能
 
@@ -148,7 +167,7 @@ U盘文件自动备份工具，支持本地存储和远程服务器双模式，�
 
 两个版本的 `settings.xml` 互相兼容：完整版换用单机版后，服务器相关配置会被忽略并清空，不会报错。
 
-## 快速开始
+## 快速开始（旧版 .NET，v1.7.2 及之前）
 
 ### 服务端
 
@@ -247,6 +266,17 @@ dotnet run
 
 ## 技术栈
 
+**C++/Win32 重构版（v1.8.0，当前发行版）**
+
+| 层级 | 技术 |
+|------|------|
+| 客户端 / 单机版 | C++20 / 原生 Win32 / MSVC（静态 CRT `/MT`，单 exe，无 .NET、无 VC 运行库） |
+| 服务端 | C++20 / HTTP.sys（Windows 内置内核服务器）/ SQLite（系统自带 `winsqlite3.dll`） |
+| 网络 | WinHTTP（客户端上传 / 下载）、HTTP.sys（服务端） |
+| 存储 | 本地文件系统 + `fileindex.db` 索引（服务端） |
+
+**旧版 .NET（v1.7.2 及之前）**
+
 | 层级 | 技术 |
 |------|------|
 | 客户端 | .NET Framework 4.7.2 / Windows Forms / Newtonsoft.Json |
@@ -255,6 +285,19 @@ dotnet run
 | 存储 | 本地文件系统（客户端 + 服务端） |
 
 ## 更新历史
+
+### v1.8.0（2027-01-01）—— C++/Win32 重构版
+完整说明见 [Release v1.8.0](https://github.com/XEKernel/USB-files-copy/releases/tag/v1.8.0) 与 [`src/README.md`](src/README.md)。
+
+- **全部重写为 C++/Win32**：客户端 / 单机版 / 服务端均为单 exe（静态 CRT，无 .NET 依赖），
+  服务端从 ASP.NET Core 改为 HTTP.sys 原生服务
+- 客户端功能对齐并修复旧版缺陷：模式重叠去重、长卷标保留序列号、取消单独成 action、
+  写回源文件 mtime、拔插重置限速窗口、限速 + 分块上传兼容
+- 服务端：全量 HTTP 端点（上传/分块/合并/下载/搜索/回收站/ZIP/统计/审计）、Bearer·Basic 鉴权、
+  **SQLite 文件索引**（`fileindex.db`，系统自带 `winsqlite3.dll`；后台重建 + 增量同步 + 回退扫描）、
+  极简 Web 首页
+- CI：Node 24 Actions，`main` 推送自动构建 + 单测 + 打包 + 发布 Release
+- 已知限制：仅 Windows 10+ x64；服务端 Web 面板为极简版；详见 Release 说明
 
 ### v1.7.1（2026-09-13）
 **Bug 修复**
@@ -349,5 +392,5 @@ MIT License
 
 ---
 
-*最后更新：2026年8月*
-*版本：v1.7.2.0*（完整更新记录见 [Releases](https://github.com/XEKernel/USB-files-copy/releases)）
+*最后更新：2027年1月*
+*版本：v1.8.0（C++/Win32 重构版）*（完整更新记录见 [Releases](https://github.com/XEKernel/USB-files-copy/releases)）
