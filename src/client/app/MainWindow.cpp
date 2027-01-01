@@ -982,10 +982,10 @@ void MainWindow::OnCommand(int id, int /*code*/) {
     }
 
     case ID_SRV_TEST:
-        AppendLog(L"测试连接：后端未接入（WinHTTP 模块将在 M4 实现）");
         if (serverStatus_ != nullptr) {
-            SetWindowTextW(serverStatus_, L"状态：后端未接入");
+            SetWindowTextW(serverStatus_, L"状态：测试中…");
         }
+        TestServerConnection();
         break;
 
     case ID_SRV_BROWSE:

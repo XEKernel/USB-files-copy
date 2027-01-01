@@ -18,6 +18,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <functional>
 #include <utility>
 #include <string>
 #include <vector>
@@ -26,6 +27,7 @@
 #include "file_filter.h"
 #include "log.h"
 #include "name_util.h"
+#include "remote_upload.h"
 #include "path_util.h"
 #include "settings.h"
 #include "settings_bridge.h"
@@ -37,6 +39,8 @@
 // `copy::` / `settings::` / `usbcopy::log::` 等写法在本文件内成立，和 headless.cpp 保持同一种读法。
 namespace app = usbcopy::app;
 namespace copy = usbcopy::copy;
+namespace http = usbcopy::http;
+namespace remote = usbcopy::remote;
 namespace path = usbcopy::path;
 namespace settings = usbcopy::settings;
 namespace volume = usbcopy::volume;
@@ -457,6 +461,12 @@ void MainWindow::ApplyRuntimeSettings() {
 
 std::wstring MainWindow::logFilePath() const {
     std::wstring directory = appSettings_.targetDirectory;
+#if !defined(LOCAL_ONLY)
+    // C#：本地存储 → 目标目录；远程存储 → 程序目录
+    if (appSettings_.saveLocation != 0) {
+        directory.clear();
+    }
+#endif
     if (directory.empty()) {
         directory = path::ExeDirectory();
     }
@@ -553,35 +563,183 @@ void MainWindow::StartNextBatch() {
         copyThread_.join();
     }
 
-    // 目标目录：界面上的当前值（未必已保存）
+    // 界面上的当前值（未必已保存）
     ReadSettingsFromControls();
-    const std::wstring target = NormalizeDirectory(appSettings_.targetDirectory);
-    if (target.empty()) {
-        usbcopy::log::Engine::Instance().Write(L"错误：未选择目标目录", true);
-        return;
+
+    bool serverMode = false;
+    remote::Config remoteConfig;
+#if !defined(LOCAL_ONLY)
+    serverMode = appSettings_.saveLocation != 0;
+    if (serverMode) {
+        remoteConfig.baseUrl = appSettings_.server.BaseUrl();
+        remoteConfig.apiBasePath = appSettings_.server.apiBasePath;
+        remoteConfig.apiToken = appSettings_.server.apiToken;
+        remoteConfig.password = appSettings_.server.password;
+        remoteConfig.validateCertificate = appSettings_.server.validateCertificate;
+        remoteConfig.timeoutSeconds = appSettings_.server.timeoutSeconds;
+        remoteConfig.chunkSizeBytes = appSettings_.server.chunkSizeBytes;
+        remoteConfig.maxRetries = appSettings_.server.maxRetries;
+        remoteConfig.useChunked = appSettings_.useChunkedUpload;
     }
-    if (!IsAbsolutePath(target)) {
-        usbcopy::log::Engine::Instance().Write(L"错误：目标路径必须是绝对路径：" + target, true);
-        return;
-    }
-    if (!settings::EnsureDirectory(target)) {
-        usbcopy::log::Engine::Instance().Write(L"错误：无法创建目标目录：" + target, true);
-        return;
-    }
-    appSettings_.targetDirectory = target;
+#endif
 
     copy::CopyOptions options;
     app::ApplyAppSettings(appSettings_, options);
-    options.targetDirectory = target;
+
+    if (!serverMode) {
+        const std::wstring target = NormalizeDirectory(appSettings_.targetDirectory);
+        if (target.empty()) {
+            usbcopy::log::Engine::Instance().Write(L"错误：未选择目标目录", true);
+            return;
+        }
+        if (!IsAbsolutePath(target)) {
+            usbcopy::log::Engine::Instance().Write(L"错误：目标路径必须是绝对路径：" + target, true);
+            return;
+        }
+        if (!settings::EnsureDirectory(target)) {
+            usbcopy::log::Engine::Instance().Write(L"错误：无法创建目标目录：" + target, true);
+            return;
+        }
+        appSettings_.targetDirectory = target;
+        options.targetDirectory = target;
+    } else {
+        // 服务器模式：本地不落盘，目标目录只用于日志路径（见 logFilePath）
+        if (remoteConfig.baseUrl.empty()) {
+            usbcopy::log::Engine::Instance().Write(L"错误：未填写服务器地址", true);
+            return;
+        }
+    }
 
     cancelRequested_.store(false);
     copying_.store(true);
     UpdateCopyButton();
 
-    copyThread_ = std::thread(&MainWindow::CopyWorker, this, batch, options);
+    copyThread_ = std::thread(&MainWindow::CopyWorker, this, batch, options, serverMode,
+                              remoteConfig);
 }
 
-void MainWindow::CopyWorker(std::vector<std::wstring> drives, copy::CopyOptions options) {
+// ============================================================================
+//  M4：服务器模式（上传到远程服务端）。本地 CopyEngine 只写本地盘，所以远程另走
+//  这套「遍历 + 上传」；判定层复用 file_filter（与本地引擎同一套顺序），
+//  计数复用 Counters（D30 语义），路径 / 命名与本地一致（{卷标}_{序列号}/相对路径）。
+// ============================================================================
+void MainWindow::UploadDriveRemote(const std::wstring& driveRoot, const std::wstring& folderName,
+                                   const copy::CopyOptions& options,
+                                   const remote::Config& remoteConfig, int& totalAll,
+                                   int& successAll, int& failureAll, bool& cancelledAny) {
+#if defined(LOCAL_ONLY)
+    (void)driveRoot; (void)folderName; (void)options; (void)remoteConfig;
+    (void)totalAll; (void)successAll; (void)failureAll; (void)cancelledAny;
+#else
+    const int baseTotal = totalAll;
+    const int baseSuccess = successAll;
+    const int baseFailure = failureAll;
+
+    copy::CopyCallbacks callbacks;
+    callbacks.onLog = [this](const std::wstring& message, bool isError) { PostCopyLog(message, isError); };
+    callbacks.onCounts = [this, baseTotal, baseSuccess, baseFailure](int total, int success, int failure) {
+        if (hwnd_ != nullptr) {
+            PostMessageW(hwnd_, kMsgCopyCounts, static_cast<WPARAM>(baseTotal + total),
+                         MAKELPARAM((baseSuccess + success) & 0xFFFF, (baseFailure + failure) & 0xFFFF));
+        }
+    };
+    copy::Counters counters(&callbacks);
+
+    std::function<void(const std::wstring&, const std::wstring&, int)> walk;
+    walk = [&](const std::wstring& dir, const std::wstring& relDir, int depth) {
+        if (cancelRequested_.load()) {
+            cancelledAny = true;
+            return;
+        }
+        // 文件（模式并集去重，D37；判定顺序同本地）
+        const std::vector<std::wstring> names =
+            copy::CollectMatchedNames(dir, options.searchPatterns);
+        for (const std::wstring& name : names) {
+            if (cancelRequested_.load()) {
+                cancelledAny = true;
+                return;
+            }
+            const std::wstring full = path::Combine(dir, name);
+            volume::FileStat stat;
+            if (!volume::StatFile(full, stat) || stat.attributes == INVALID_FILE_ATTRIBUTES) {
+                continue;
+            }
+            const copy::FileEvaluation eval =
+                copy::EvaluateFile(full, name, stat.size, stat.attributes, options, false);
+            const std::wstring rel = relDir.empty() ? name : (relDir + L"/" + name);
+            if (!eval.decision.ok()) {
+                counters.Skip(rel, eval.decision.reason, eval.countedAsFailure);
+                continue;
+            }
+            std::wstring remotePath = folderName + L"/" + rel;
+            if (options.duplicateAction == copy::DuplicateAction::Skip ||
+                options.duplicateAction == copy::DuplicateAction::KeepBoth) {
+                if (remote::RemoteExists(remoteConfig, remotePath)) {
+                    if (options.duplicateAction == copy::DuplicateAction::Skip) {
+                        PostCopyLog(L"远程已存在，跳过：" + remotePath, false);
+                        counters.Skip(rel, copy::reason::kDuplicateSkip, false);
+                        continue;
+                    }
+                    // KeepBoth：`stem (n).ext`
+                    const size_t dot = name.find_last_of(L'.');
+                    const std::wstring stem = (dot == std::wstring::npos) ? name : name.substr(0, dot);
+                    const std::wstring ext = (dot == std::wstring::npos) ? std::wstring() : name.substr(dot);
+                    for (int n = 1; n < 10000; ++n) {
+                        const std::wstring candidate = stem + L" (" + std::to_wstring(n) + L")" + ext;
+                        const std::wstring remoteCandidate =
+                            folderName + L"/" + (relDir.empty() ? candidate : (relDir + L"/" + candidate));
+                        if (!remote::RemoteExists(remoteConfig, remoteCandidate)) {
+                            remotePath = remoteCandidate;
+                            break;
+                        }
+                    }
+                }
+            }
+            const remote::Result result = remote::UploadFile(remoteConfig, remotePath, full);
+            if (result.ok) {
+                counters.Copy(rel);
+                PostCopyLog(L"成功复制：" + full + L" -> " + remotePath, false);
+            } else {
+                counters.Fail(rel, copy::reason::kCopyError);
+                PostCopyLog(L"复制失败：" + full + L" | 错误：" + result.error, true);
+            }
+        }
+        // 子目录
+        if (copy::DepthExceeded(depth, options)) {
+            return;
+        }
+        for (const std::wstring& sub : copy::CollectSubdirectories(dir)) {
+            const std::wstring subFull = path::Combine(dir, sub);
+            const DWORD attributes = path::Attributes(subFull);
+            const copy::FileDecision directoryDecision = copy::EvaluateDirectory(sub, attributes);
+            const std::wstring subRel = relDir.empty() ? sub : (relDir + L"/" + sub);
+            if (!directoryDecision.ok()) {
+                continue;
+            }
+            if (!copy::PassFolderNameFilter(sub, options)) {
+                continue;
+            }
+            walk(subFull, subRel, depth + 1);
+            if (cancelledAny) {
+                return;
+            }
+        }
+    };
+
+    walk(driveRoot, std::wstring(), 0);
+
+    totalAll = baseTotal + counters.total();
+    successAll = baseSuccess + counters.success();
+    failureAll = baseFailure + counters.failure();
+#endif
+}
+
+void MainWindow::CopyWorker(std::vector<std::wstring> drives, copy::CopyOptions options,
+                            bool serverMode, remote::Config remoteConfig) {
+#if defined(LOCAL_ONLY)
+    (void)serverMode;
+    (void)remoteConfig;
+#endif
     int totalAll = 0;
     int successAll = 0;
     int failureAll = 0;
@@ -630,6 +788,17 @@ void MainWindow::CopyWorker(std::vector<std::wstring> drives, copy::CopyOptions 
 
         if (driveAction == copy::DriveAction::StopCopy) {
             PostCopyLog(L"检测到停止复制文件，跳过该U盘：" + drive + L"（" + markerPath + L"）", true);
+            continue;
+        }
+
+        if (serverMode) {
+#if !defined(LOCAL_ONLY)
+            UploadDriveRemote(drive, folderName, options, remoteConfig, totalAll, successAll,
+                              failureAll, cancelledAny);
+            if (cancelledAny) {
+                break;
+            }
+#endif
             continue;
         }
 
@@ -876,4 +1045,69 @@ void MainWindow::ForgetDriveId(const std::wstring& driveRoot) {
     if (!driveId.empty()) {
         copy::ForgetDriveInsertion(driveId);
     }
+}
+
+// ============================================================================
+//  M4：测试连接（对应 Form1 的「测试连接」按钮 / HttpFileDestination.TestConnectionAsync）
+//  同步调用（5s 超时），窗口线程阻塞可接受；结果写日志 + 状态标签。
+// ============================================================================
+void MainWindow::TestServerConnection() {
+#if defined(LOCAL_ONLY)
+    return;
+#else
+    ReadSettingsFromControls();
+    remote::Config config;
+    config.baseUrl = appSettings_.server.BaseUrl();
+    config.apiBasePath = appSettings_.server.apiBasePath;
+    config.apiToken = appSettings_.server.apiToken;
+    config.password = appSettings_.server.password;
+    config.validateCertificate = appSettings_.server.validateCertificate;
+    config.timeoutSeconds = 5;   // 界面同步等待，别用 30s
+    if (config.baseUrl.empty()) {
+        usbcopy::log::Engine::Instance().Write(L"测试连接失败：未填写服务器地址", true);
+        if (serverStatus_ != nullptr) {
+            SetWindowTextW(serverStatus_, L"状态：未填写地址");
+        }
+        return;
+    }
+    // 1) 健康检查（免认证）：只说明服务在线
+    const remote::Result health = remote::TestConnection(config);
+    if (!health.ok) {
+        usbcopy::log::Engine::Instance().Write(L"测试连接失败：" + health.error, true);
+        if (serverStatus_ != nullptr) {
+            SetWindowTextW(serverStatus_, L"状态：连接失败");
+        }
+        return;
+    }
+    // 2) 带认证访问 stats：令牌/密码错误在这里暴露（健康检查永远 200）
+    http::Config httpConfig;
+    httpConfig.baseUrl = config.baseUrl;
+    httpConfig.apiBasePath = config.apiBasePath;
+    httpConfig.apiToken = config.apiToken;
+    httpConfig.password = config.password;
+    httpConfig.validateCertificate = config.validateCertificate;
+    httpConfig.timeoutSeconds = 5;
+    http::Client client(httpConfig);
+    const http::Response stats = client.Get(http::ApiBaseUrl(httpConfig) + L"/stats");
+    if (stats.status == 401 || stats.status == 403) {
+        usbcopy::log::Engine::Instance().Write(L"测试连接失败：认证被拒绝（HTTP " +
+                                                   std::to_wstring(stats.status) + L"），请检查令牌/密码", true);
+        if (serverStatus_ != nullptr) {
+            SetWindowTextW(serverStatus_, L"状态：认证失败");
+        }
+        return;
+    }
+    if (!stats.ok()) {
+        usbcopy::log::Engine::Instance().Write(L"测试连接失败：stats 接口返回 HTTP " +
+                                                   std::to_wstring(stats.status), true);
+        if (serverStatus_ != nullptr) {
+            SetWindowTextW(serverStatus_, L"状态：接口异常");
+        }
+        return;
+    }
+    usbcopy::log::Engine::Instance().Write(L"测试连接成功：" + config.baseUrl, false);
+    if (serverStatus_ != nullptr) {
+        SetWindowTextW(serverStatus_, L"状态：连接正常");
+    }
+#endif
 }

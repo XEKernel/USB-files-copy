@@ -13,6 +13,7 @@
 
 #include "copy_options.h"
 #include "hotkeys.h"
+#include "remote_upload.h"
 #include "settings.h"
 #include "ui_settings.h"
 #include "usb_watcher.h"
@@ -184,7 +185,12 @@ private:
     void EnqueueDrives(const std::vector<std::wstring>& drives);
     void StartNextBatch();
     // options 按值传入：复制期间用户可能继续改界面，worker 不许读 appSettings_
-    void CopyWorker(std::vector<std::wstring> drives, usbcopy::copy::CopyOptions options);
+    void CopyWorker(std::vector<std::wstring> drives, usbcopy::copy::CopyOptions options,
+                    bool serverMode, usbcopy::remote::Config remoteConfig);
+    void UploadDriveRemote(const std::wstring& driveRoot, const std::wstring& folderName,
+                           const usbcopy::copy::CopyOptions& options,
+                           const usbcopy::remote::Config& remoteConfig, int& totalAll,
+                           int& successAll, int& failureAll, bool& cancelledAny);
     void CancelCopy();
     void UpdateCopyButton();
     void HandleCopyLog(const std::wstring& line);
@@ -193,6 +199,9 @@ private:
     void HandleDriveArrived(const std::wstring& driveRoot);
     void PostCopyLog(const std::wstring& message, bool isError);
     void AddTrayNotification(const wchar_t* title, const wchar_t* text);
+
+    // ---- 服务器（M4）----
+    void TestServerConnection();
 
     // ---- 监听（M3）----
     void StartWatcher();

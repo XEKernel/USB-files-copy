@@ -62,8 +62,15 @@ $commonSources = @(
     'src\common\name_util.cpp',
     'src\common\copy_callbacks.cpp',
     'src\common\volume.cpp',
-    'src\common\jsonl_writer.cpp'
+    'src\common\jsonl_writer.cpp',
+    'src\common\http_client.cpp',
+    'src\common\remote_upload.cpp'
 )
+if ($Lite -or $Tests) {
+    # 单机版：不编译上传代码（验收要求「单机版字符串检索无 WinHttp / ChunkUpload」）
+    # 测试二进制也不链接 WinHTTP
+    $commonSources = $commonSources | Where-Object { $_ -notmatch 'http_client|remote_upload' }
+}
 
 if ($Tests) {
     $name = 'm1_tests'
@@ -91,6 +98,7 @@ if ($Tests) {
     )
     $libs = @('user32.lib', 'gdi32.lib', 'comctl32.lib', 'shell32.lib', 'ole32.lib', 'uuid.lib',
               'comdlg32.lib', 'advapi32.lib', 'crypt32.lib')
+    if (-not $Lite) { $libs += 'winhttp.lib' }   # M4：服务器上传（单机版不链接、不编译上传代码）
 }
 
 # ---- 编译 ----
