@@ -23,8 +23,10 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "file_index.h"
 #include "json.h"
 #include "path_util.h"
 #include "settings.h"
@@ -44,6 +46,7 @@ struct Config {
 
 Config g_config;
 std::wstring g_rootAbs;
+usbcopy::server::FileIndex g_index;
 
 void LogLine(const std::wstring& text) {
     SYSTEMTIME t{};
@@ -170,6 +173,15 @@ bool SafePath(const std::wstring& rel, std::wstring& abs, bool* bad = nullptr) {
     }
     abs = usbcopy::path::Combine(g_rootAbs, cleaned);
     return usbcopy::path::IsUnder(g_rootAbs, abs);
+}
+
+// 索引里的 path 一律"相对根、'/' 分隔、无前导斜杠"
+std::wstring NormalizeRel(std::wstring rel) {
+    for (auto& ch : rel) {
+        if (ch == L'\\') ch = L'/';
+    }
+    while (!rel.empty() && rel.front() == L'/') rel.erase(rel.begin());
+    return rel;
 }
 
 std::string JsonEscape(const std::wstring& s) {
@@ -371,8 +383,7 @@ void CollectFiles(const std::wstring& dir, const std::wstring& rel,
     do {
         const std::wstring name = data.cFileName;
         if (name == L"." || name == L"..") continue;
-        if (wcsstr(name.c_str(), L"._chunks") != nullptr) continue;
-        if (name == L".trash" || name == L"audit.log" || name == L"fileindex.db") continue;
+        if (usbcopy::server::IsExcludedEntryName(name)) continue;
         const std::wstring full = usbcopy::path::Combine(dir, name);
         const std::wstring r = rel.empty() ? name : (rel + L"/" + name);
         if (usbcopy::path::IsDirectory(full)) {
@@ -416,28 +427,30 @@ Reply Handle(const std::wstring& method, const std::wstring& path, const std::ws
     }
     AuditLine(method, path, query, authHeader);
 
-    // ---- stats ----
+    // ---- stats（索引就绪时走 SQLite，未就绪回退实时扫描；两者口径一致：递归、排除保留项）----
     if (method == L"GET" && path == L"/api/file/stats") {
         long long files = 0, total = 0;
-        WIN32_FIND_DATAW data{};
-        HANDLE h = FindFirstFileW(usbcopy::path::ToExtended(usbcopy::path::Combine(g_rootAbs, L"*")).c_str(), &data);
-        if (h != INVALID_HANDLE_VALUE) {
-            do {
-                const std::wstring name = data.cFileName;
-                if (name == L".trash" || name == L"audit.log" || name == L"fileindex.db") continue;
-                const std::wstring full = usbcopy::path::Combine(g_rootAbs, name);
-                usbcopy::volume::FileStat st;
-                if (!usbcopy::path::IsDirectory(full) && usbcopy::volume::StatFile(full, st)) {
-                    ++files;
-                    total += st.size;
-                }
-            } while (FindNextFileW(h, &data));
-            FindClose(h);
+        const bool fromIndex = g_index.Ready() && g_index.Stats(files, total);
+        if (!fromIndex) {
+            files = 0;
+            total = 0;
+            std::vector<std::pair<std::wstring, long long>> all;
+            CollectFiles(g_rootAbs, L"", all);
+            for (const auto& f : all) {
+                ++files;
+                total += f.second;
+            }
         }
-        wchar_t buf[128];
+        wchar_t mbBuf[64]{};
+        swprintf_s(mbBuf, L"%.2f", static_cast<double>(total) / (1024.0 * 1024.0));
+        wchar_t buf[256];
         swprintf_s(buf, L"{\"fileCount\":%lld,\"totalBytes\":%lld,\"rootPath\":\"", files, total);
         Reply r;
-        r.body = WideToUtf8(buf) + JsonEscape(g_rootAbs) + "\"}";
+        // 前三个字段是 C++ 版既有输出；后三个字段对齐旧 .NET 服务端（C# 客户端/Web 面板读的是它们）
+        r.body = WideToUtf8(buf) + JsonEscape(g_rootAbs) + "\"" +
+                 ",\"totalFiles\":" + std::to_string(files) +
+                 ",\"totalSizeBytes\":" + std::to_string(total) +
+                 ",\"totalSizeMB\":" + WideToUtf8(mbBuf) + "}";
         return r;
     }
 
@@ -527,6 +540,7 @@ Reply Handle(const std::wstring& method, const std::wstring& path, const std::ws
             DeleteFileW(usbcopy::path::ToExtended(part).c_str());
         }
         RemoveDirectoryW(usbcopy::path::ToExtended(dir).c_str());
+        g_index.UpsertFromDisk(g_rootAbs, rel);
         Reply r;
         r.body = "{\"message\":\"文件合并成功\"}";
         return r;
@@ -548,6 +562,7 @@ Reply Handle(const std::wstring& method, const std::wstring& path, const std::ws
             const std::wstring trashPrefix = L".trash/";
             if (Lower(rel).rfind(trashPrefix, 0) == 0) {
                 if (!DeleteFileW(usbcopy::path::ToExtended(abs).c_str())) return JsonError(500, L"删除失败");
+                g_index.Remove(rel);
                 Reply r;
                 r.body = "{\"message\":\"deleted\"}";
                 return r;
@@ -559,6 +574,7 @@ Reply Handle(const std::wstring& method, const std::wstring& path, const std::ws
             if (usbcopy::path::FileExists(trashPath)) DeleteFileW(usbcopy::path::ToExtended(trashPath).c_str());
             if (!MoveFileExW(usbcopy::path::ToExtended(abs).c_str(), usbcopy::path::ToExtended(trashPath).c_str(), MOVEFILE_REPLACE_EXISTING))
                 return JsonError(500, L"移入回收站失败");
+            g_index.Remove(rel);
             Reply r;
             r.body = "{\"message\":\"moved to trash\"}";
             return r;
@@ -571,6 +587,7 @@ Reply Handle(const std::wstring& method, const std::wstring& path, const std::ws
             if (!f) return JsonError(500, L"无法写入目标文件");
             DWORD written = 0;
             if (!body.empty()) WriteFile(f.get(), body.data(), static_cast<DWORD>(body.size()), &written, nullptr);
+            g_index.UpsertFromDisk(g_rootAbs, rel);
             Reply r;
             r.status = 201;
             r.body = "{\"message\":\"uploaded\"}";
@@ -591,7 +608,7 @@ Reply Handle(const std::wstring& method, const std::wstring& path, const std::ws
             do {
                 const std::wstring name = data.cFileName;
                 if (name == L"." || name == L"..") continue;
-                if (name == L".trash" || name == L"audit.log" || name == L"fileindex.db") continue;
+                if (usbcopy::server::IsExcludedEntryName(name)) continue;
                 const std::wstring full = usbcopy::path::Combine(abs, name);
                 usbcopy::volume::FileStat st;
                 usbcopy::volume::StatFile(full, st);
@@ -619,23 +636,101 @@ Reply Handle(const std::wstring& method, const std::wstring& path, const std::ws
         return r;
     }
 
-    // ---- search ----
+    // ---- search（索引就绪走 SQLite；未就绪回退实时扫描，响应结构一致）----
+    // 响应对齐旧 .NET 服务端：{ total, page, pageSize, items:[{path,name,sizeBytes,sizeKB,
+    // sizeMB,lastWriteTimeUtc,isDirectory}] }
     if (method == L"GET" && path == L"/api/file/search") {
-        const std::wstring keyword = Lower(QueryParam(query, L"keyword"));
-        std::vector<std::pair<std::wstring, long long>> files;
-        CollectFiles(g_rootAbs, L"", files);
-        std::string items;
-        for (const auto& f : files) {
-            if (!keyword.empty()) {
+        const std::wstring keyword = QueryParam(query, L"keyword");
+        const std::wstring extension = QueryParam(query, L"extension");
+        const std::wstring startDate = QueryParam(query, L"startDate");
+        const std::wstring endDate = QueryParam(query, L"endDate");
+        int page = _wtoi(QueryParam(query, L"page").c_str());
+        int pageSize = _wtoi(QueryParam(query, L"pageSize").c_str());
+        if (page < 1) page = 1;
+        if (pageSize <= 0) pageSize = 100;
+        if (pageSize > 1000) pageSize = 1000;
+
+        usbcopy::server::SearchResult result;
+        bool indexed = false;
+        if (g_index.Ready()) {
+            usbcopy::server::SearchQuery q;
+            q.keyword = keyword;
+            q.extension = extension;
+            q.startDate = startDate;
+            q.endDate = endDate;
+            q.page = page;
+            q.pageSize = pageSize;
+            indexed = g_index.Search(q, result);
+        }
+        if (!indexed) {
+            // 回退：实时扫描（索引未就绪/尚未建好时）
+            std::vector<std::pair<std::wstring, long long>> files;
+            CollectFiles(g_rootAbs, L"", files);
+            const std::wstring kw = Lower(keyword);
+            std::wstring ext = extension;
+            while (!ext.empty() && ext.front() == L'.') ext.erase(ext.begin());
+            ext = Lower(ext);
+            std::vector<usbcopy::server::IndexedFile> matched;
+            for (const auto& f : files) {
                 const size_t slash = f.first.find_last_of(L'/');
-                const std::wstring name = (slash == std::wstring::npos) ? f.first : f.first.substr(slash + 1);
-                if (Lower(name).find(keyword) == std::wstring::npos) continue;
+                const std::wstring name =
+                    (slash == std::wstring::npos) ? f.first : f.first.substr(slash + 1);
+                const std::wstring lname = Lower(name);
+                if (!kw.empty() && lname.find(kw) == std::wstring::npos) continue;
+                if (!ext.empty()) {
+                    const std::wstring suffix = L"." + ext;
+                    if (lname.size() < suffix.size() ||
+                        lname.compare(lname.size() - suffix.size(), suffix.size(), suffix) != 0)
+                        continue;
+                }
+                usbcopy::server::IndexedFile item;
+                item.path = f.first;
+                item.name = name;
+                item.size = f.second;
+                WIN32_FILE_ATTRIBUTE_DATA info{};
+                const std::wstring full = usbcopy::path::Combine(g_rootAbs, f.first);
+                if (GetFileAttributesExW(usbcopy::path::ToExtended(full).c_str(),
+                                         GetFileExInfoStandard, &info)) {
+                    item.lastWrite =
+                        usbcopy::server::FileIndex::FormatFileTimeUtc(info.ftLastWriteTime);
+                }
+                matched.push_back(std::move(item));
             }
+            std::sort(matched.begin(), matched.end(),
+                      [](const usbcopy::server::IndexedFile& a,
+                         const usbcopy::server::IndexedFile& b) {
+                          if (a.lastWrite != b.lastWrite) return a.lastWrite > b.lastWrite;
+                          return a.path < b.path;
+                      });
+            result.total = static_cast<long long>(matched.size());
+            const size_t offset = static_cast<size_t>(page - 1) * static_cast<size_t>(pageSize);
+            if (offset < matched.size()) {
+                const size_t last =
+                    (std::min)(matched.size(), offset + static_cast<size_t>(pageSize));
+                result.items.assign(matched.begin() + static_cast<ptrdiff_t>(offset),
+                                    matched.begin() + static_cast<ptrdiff_t>(last));
+            }
+        }
+
+        std::string items;
+        for (const auto& f : result.items) {
+            std::wstring when = f.lastWrite;
+            if (when.size() >= 19) when = when.substr(0, 19) + L"Z";   // "O" → yyyy-MM-ddTHH:mm:ssZ
+            wchar_t kbBuf[32]{};
+            wchar_t mbBuf[32]{};
+            swprintf_s(kbBuf, L"%.1f", static_cast<double>(f.size) / 1024.0);
+            swprintf_s(mbBuf, L"%.2f", static_cast<double>(f.size) / (1024.0 * 1024.0));
             if (!items.empty()) items += ",";
-            items += "{\"path\":\"" + JsonEscape(f.first) + "\",\"size\":" + std::to_string(f.second) + "}";
+            items += "{\"path\":\"" + JsonEscape(f.path) + "\",\"name\":\"" +
+                     JsonEscape(f.name) + "\",\"sizeBytes\":" + std::to_string(f.size) +
+                     ",\"sizeKB\":" + WideToUtf8(kbBuf) + ",\"sizeMB\":" + WideToUtf8(mbBuf) +
+                     ",\"lastWriteTimeUtc\":\"" + JsonEscape(when) +
+                     "\",\"isDirectory\":false}";
         }
         Reply r;
-        r.body = "[" + items + "]";
+        r.body = "{\"total\":" + std::to_string(result.total) +
+                 ",\"page\":" + std::to_string(page) +
+                 ",\"pageSize\":" + std::to_string(pageSize) + ",\"items\":[" + items + "]}";
         return r;
     }
 
@@ -708,6 +803,7 @@ Reply Handle(const std::wstring& method, const std::wstring& path, const std::ws
         EnsureParent(to);
         if (!MoveFileExW(usbcopy::path::ToExtended(from).c_str(), usbcopy::path::ToExtended(to).c_str(), MOVEFILE_REPLACE_EXISTING))
             return JsonError(500, L"恢复失败");
+        g_index.UpsertFromDisk(g_rootAbs, cleaned);
         Reply r;
         r.body = "{\"message\":\"restored\"}";
         return r;
@@ -817,6 +913,18 @@ int wmain(int argc, wchar_t** argv) {
     }
     usbcopy::settings::EnsureDirectory(g_rootAbs);
     g_auditPath = usbcopy::path::Combine(g_rootAbs, L"audit.log");
+
+    // 文件索引：打开后在后台线程全量重建；重建完成前 Ready()==false → 搜索/统计回退实时扫描
+    const std::wstring dbPath = usbcopy::path::Combine(g_rootAbs, L"fileindex.db");
+    if (g_index.Open(dbPath)) {
+        LogLine(L"文件索引：" + dbPath + L"（后台重建中）");
+        std::thread([rootAbs = g_rootAbs]() {
+            const bool ok = g_index.Rebuild(rootAbs);
+            LogLine(ok ? L"文件索引构建完成" : L"文件索引构建失败，搜索/统计回退实时扫描");
+        }).detach();
+    } else {
+        LogLine(L"文件索引打开失败（winsqlite3），搜索/统计回退实时扫描");
+    }
 
     HTTPAPI_VERSION version = HTTPAPI_VERSION_2;
     ULONG result = HttpInitialize(version, HTTP_INITIALIZE_SERVER, nullptr);

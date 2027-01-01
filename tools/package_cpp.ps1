@@ -38,6 +38,7 @@ $serverReadme = @(
   "- start: UsbCopyServer.exe  (reads server.json beside exe)",
   "         UsbCopyServer.exe --port 5088 --root Storage --token <token>",
   "- endpoints: /api/health, /api/file/{stats,file,list,download,search,chunk-status,chunk,merge,download-zip,cleanup}",
+  "- file index: <root>\fileindex.db (SQLite via Windows built-in winsqlite3.dll; rebuilt on startup)",
   "- web panel: http://localhost:5088/ (enter ApiToken to list files)",
   "- requires admin (HTTP.sys URL prefix); compatible with old .NET server protocol"
 ) -join "`r`n"

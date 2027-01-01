@@ -81,9 +81,9 @@ if ($Lite -or $Tests -or $Server) {
 if ($Server) {
     $name = 'UsbCopyServer'
     $subsystem = 'CONSOLE'
-    $sources = $commonSources + @('src\server\main.cpp')
+    $sources = $commonSources + @('src\server\main.cpp', 'src\server\file_index.cpp')
     $libs = @('kernel32.lib', 'user32.lib', 'gdi32.lib', 'shell32.lib', 'advapi32.lib',
-              'crypt32.lib', 'httpapi.lib')
+              'crypt32.lib', 'httpapi.lib', 'winsqlite3.lib')
 } elseif ($Tests) {
     $name = 'm1_tests'
     $subsystem = 'CONSOLE'

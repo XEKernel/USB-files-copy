@@ -1,7 +1,8 @@
 # C++ / Win32 客户端（重构中）
 
-当前状态：**M1–M5 完成**（客户端 + HTTP.sys 服务端：核心端点/搜索/ZIP/审计/极简 Web 页）；**M6 打包脚本就绪**（tools/package_cpp.ps1）。
-剩余：SQLite 索引（服务端用实时扫描）。远程目录浏览窗口（RemoteBrowser.cpp）、CI cpp job 均已完成。
+当前状态：**M1–M6 完成** —— 客户端 + HTTP.sys 服务端 + 三产物打包（`tools/package_cpp.ps1`）全部接通。
+服务端含核心端点 / 搜索 / 回收站 / ZIP / 审计 / 极简 Web 页，**SQLite 文件索引已接入**（`fileindex.db`，启动后台重建 + 增删改增量同步，见下文「服务端文件索引」）。
+剩余：仅 GitHub Actions 上的 `cpp` job 尚未在本地验证。
 
 - 目标：C++（MSVC）+ 原生 Win32，无框架；Win10+；单文件（静态 CRT `/MT`）
 - 规划：仓库上一级 `重构规划-CPP-Win32.md`
@@ -23,6 +24,7 @@
 .\build.ps1 -Tests -Run     # 构建并直接跑测试
 .\build.ps1 -Lite -Run      # 构建并启动
 .\build.ps1 -TestDrive     # 测试专用：允许把 USBCOPY_TEST_REMOVABLE 指定的固定盘当可移动盘
+.\build.ps1 -Server        # 服务端    → out\bin\release-server\UsbCopyServer.exe
 ```
 
 **没有真 U 盘时怎么验证**（避免反复插拔磨损 U 盘，2027-01-01 起）：
@@ -88,6 +90,9 @@ src/
       icon.ico
   tests/
     m1_tests.cpp          M1 验收测试（控制台，退出码 0 = 全绿；`--import-xml` 为探针模式）
+  server/
+    main.cpp              HTTP.sys 服务端（端点/鉴权/回收站/ZIP/审计/Web 首页；端点清单见文件头）
+    file_index.h/.cpp     SQLite 文件索引（Win10+ 自带 winsqlite3.dll）：启动后台重建 + 增量同步
 build.ps1                 编译 + 资源 + 链接（不依赖 CMake / nmake）
 tools/
   interop/
@@ -130,6 +135,25 @@ tools/
 - **DPAPI**：`CryptProtectData(CurrentUser)` + 固定 entropy（`U盘文件复制器_SALT_2024` 的 UTF-8，
   29 字节），密文以 **Base64** 存盘，与 C# 版可互相解密。
   改这块后必须跑 `tools\interop\verify_dpapi_settings.py`（让 C# 版真实参与一次加解密）。
+- **服务端文件索引（SQLite）**：`<root>\fileindex.db`，表结构与旧 .NET 版 `Server/Services/FileIndex.cs`
+  一致（`files(path PK, name, size, last_write, is_dir)`；`path` 相对根、`'/'` 分隔，
+  `last_write` 为 ISO 8601 UTC 的 `"O"` 形态，`is_dir` 恒 0 —— 只索引文件，与 C# 相同）。
+  - **不引入第三方文件**：链接的 `winsqlite3.lib` 指向 **Windows 10+ 自带的 `winsqlite3.dll`**
+    （系统 DLL，不随包分发），服务端仍是单 exe；其余构建不链接它。
+  - **启动**：打开库后在**后台线程**全量重建（`DELETE FROM files` + 事务内批量写入）。
+    重建完成前 `FileIndex::Ready()==false` → `search`/`stats` 回退实时扫描，口径一致；
+    重建失败也保持回退（不会因为索引坏了导致接口不可用）。
+  - **增量同步**（与文件操作同一请求内完成）：`PUT /api/file/file`、`POST /api/file/merge`、
+    `POST /api/file/restore` → `UpsertFromDisk`；`DELETE /api/file/file`（软删与回收站内硬删）
+    → `Remove`。`.trash` 不进索引；分块/回收站/保留文件名的排除集中在 `IsExcludedEntryName`。
+  - **搜索**（`GET /api/file/search`）：支持 `keyword` / `extension` / `startDate` / `endDate` /
+    `page` / `pageSize`，走索引（`name LIKE` 过滤，`ORDER BY last_write DESC`，与 C# 相同）；
+    **响应对齐旧 .NET 服务端**：`{ total, page, pageSize, items:[{path,name,sizeBytes,sizeKB,
+    sizeMB,lastWriteTimeUtc,isDirectory}] }`（`lastWriteTimeUtc` 为 `yyyy-MM-ddTHH:mm:ssZ`）。
+  - **统计**（`GET /api/file/stats`）：走索引 `COUNT(*)/SUM(size)`（递归、排除保留项），
+    返回原有 `fileCount`/`totalBytes`/`rootPath`，并补旧服务端的 `totalFiles`/`totalSizeBytes`/`totalSizeMB`。
+  - **已知限制**：服务运行期间**绕过 API 直接往 root 里放/删文件**不会被感知（与 C# 相同，
+    重启时重建即可）；如需索引不可用时的行为见 `fileindex.db` 被占用/损坏 → 自动回退扫描。
 
 ## 已完成 / 未完成
 
@@ -141,9 +165,9 @@ tools/
 | 配置 UI 接线（600ms 防抖、「保存设置」、日志路径跟随目标） | ✅ M3 |
 | 托盘热键（U→S→B、5×ESC）、开机自启（含隐藏启动） | ✅ M3 |
 | 立即复制 / 取消复制 / 插入即复制 / 完成通知 | ✅ M3 |
-| 服务器上传（WinHTTP）+ 远程浏览 | ⬜ M4 |
-| 服务端（HTTP.sys + Web 面板） | ⬜ M5 |
-| 双版本打包 / CI 切换 / 灰度 | ⬜ M6 |
+| 服务器上传（WinHTTP）+ 远程浏览 | ✅ M4 |
+| 服务端（HTTP.sys；含 SQLite 索引、回收站、ZIP、审计、Web 首页） | ✅ M5 |
+| 双版本客户端 + 服务端 + 单机版三产物打包 / CI `cpp` job | ✅ M6（`tools/package_cpp.ps1`、`.github/workflows/build.yml`） |
 
 > **新增模块别忘 build.ps1**：`$commonSources` 里的源文件按**文件名**生成 obj，
 > 新增文件要同时加到「客户端」与「测试」两个列表（测试链接 `copy_engine` /
