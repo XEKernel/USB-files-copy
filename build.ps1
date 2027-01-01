@@ -15,7 +15,8 @@ param(
     [switch]$Lite,
     [switch]$Tests,
     [switch]$Run,
-    [switch]$TestDrive
+    [switch]$TestDrive,
+    [switch]$Server
 )
 
 $ErrorActionPreference = 'Stop'
@@ -31,7 +32,7 @@ if (-not (Test-Path $envScript)) {
 . $envScript
 
 # ---- 输出目录 ----
-$suffix = if ($Tests -and $Lite) { '-tests-lite' } elseif ($Tests) { '-tests' } elseif ($Lite) { '-lite' } elseif ($TestDrive) { '-testdrive' } else { '' }
+$suffix = if ($Server) { '-server' } elseif ($Tests -and $Lite) { '-tests-lite' } elseif ($Tests) { '-tests' } elseif ($Lite) { '-lite' } elseif ($TestDrive) { '-testdrive' } else { '' }
 $objDir = Join-Path $root "out\obj\$Config$suffix"
 $binDir = Join-Path $root "out\bin\$Config$suffix"
 New-Item -ItemType Directory -Force -Path $objDir, $binDir | Out-Null
@@ -66,13 +67,18 @@ $commonSources = @(
     'src\common\http_client.cpp',
     'src\common\remote_upload.cpp'
 )
-if ($Lite -or $Tests) {
+if ($Lite -or $Tests -or $Server) {
     # 单机版：不编译上传代码（验收要求「单机版字符串检索无 WinHttp / ChunkUpload」）
     # 测试二进制也不链接 WinHTTP
     $commonSources = $commonSources | Where-Object { $_ -notmatch 'http_client|remote_upload' }
 }
 
-if ($Tests) {
+if ($Server) {
+    $name = 'UsbCopyServer'
+    $subsystem = 'CONSOLE'
+    $sources = $commonSources + @('src\server\main.cpp')
+    $libs = @('kernel32.lib', 'user32.lib', 'advapi32.lib', 'crypt32.lib', 'httpapi.lib')
+} elseif ($Tests) {
     $name = 'm1_tests'
     $subsystem = 'CONSOLE'
     # M2-A：复制引擎（src\client\app\copy_engine.cpp）无 UI 依赖，测试直接链接
@@ -114,7 +120,7 @@ foreach ($src in $sources) {
 
 # ---- 资源（图标 + 清单 + 版本信息；测试程序不需要）----
 $resourceArgs = @()
-if (-not $Tests) {
+if (-not $Tests -and -not $Server) {
     Write-Host '[rc] src\client\res\app.rc'
     $res = Join-Path $objDir 'app.res'
     $resDir = Join-Path $root 'src\client\res'
