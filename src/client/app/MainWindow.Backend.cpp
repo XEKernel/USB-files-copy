@@ -286,7 +286,6 @@ void MainWindow::ApplySettingsToControls() {
     SetControlText(Control(ID_SRV_PORT), std::to_wstring(s.server.port));
     SetChecked(Control(ID_SRV_HTTPS), s.server.useHttps);
     SetControlText(Control(ID_SRV_TOKEN), s.server.apiToken);
-    SetControlText(Control(ID_SRV_PASSWORD), s.server.password);
     SetChecked(Control(ID_SRV_CHUNKED), s.useChunkedUpload);
     SetControlText(Control(ID_SRV_CHUNK_SIZE),
                    std::to_wstring(s.server.chunkSizeBytes / (1024 * 1024)));
@@ -371,7 +370,6 @@ void MainWindow::ReadSettingsFromControls() {
     s.server.port = static_cast<int>(IntegerOf(Control(ID_SRV_PORT), 443));
     s.server.useHttps = IsChecked(Control(ID_SRV_HTTPS));
     s.server.apiToken = ControlText(Control(ID_SRV_TOKEN));
-    s.server.password = ControlText(Control(ID_SRV_PASSWORD));
     s.useChunkedUpload = IsChecked(Control(ID_SRV_CHUNKED));
     const long long chunkMb = IntegerOf(Control(ID_SRV_CHUNK_SIZE), 1);
     const long long chunkBytes = (chunkMb > 0 ? chunkMb : 1) * 1024 * 1024;
@@ -574,7 +572,6 @@ void MainWindow::StartNextBatch() {
         remoteConfig.baseUrl = appSettings_.server.BaseUrl();
         remoteConfig.apiBasePath = appSettings_.server.apiBasePath;
         remoteConfig.apiToken = appSettings_.server.apiToken;
-        remoteConfig.password = appSettings_.server.password;
         remoteConfig.validateCertificate = appSettings_.server.validateCertificate;
         remoteConfig.timeoutSeconds = appSettings_.server.timeoutSeconds;
         remoteConfig.chunkSizeBytes = appSettings_.server.chunkSizeBytes;
@@ -1056,11 +1053,17 @@ void MainWindow::TestServerConnection() {
     return;
 #else
     ReadSettingsFromControls();
+    if (appSettings_.server.serverAddress.empty()) {
+        usbcopy::log::Engine::Instance().Write(L"测试连接失败：未填写服务器地址", true);
+        if (serverStatus_ != nullptr) {
+            SetWindowTextW(serverStatus_, L"状态：未填写地址");
+        }
+        return;
+    }
     remote::Config config;
     config.baseUrl = appSettings_.server.BaseUrl();
     config.apiBasePath = appSettings_.server.apiBasePath;
     config.apiToken = appSettings_.server.apiToken;
-    config.password = appSettings_.server.password;
     config.validateCertificate = appSettings_.server.validateCertificate;
     config.timeoutSeconds = 5;   // 界面同步等待，别用 30s
     if (config.baseUrl.empty()) {
@@ -1084,14 +1087,13 @@ void MainWindow::TestServerConnection() {
     httpConfig.baseUrl = config.baseUrl;
     httpConfig.apiBasePath = config.apiBasePath;
     httpConfig.apiToken = config.apiToken;
-    httpConfig.password = config.password;
     httpConfig.validateCertificate = config.validateCertificate;
     httpConfig.timeoutSeconds = 5;
     http::Client client(httpConfig);
     const http::Response stats = client.Get(http::ApiBaseUrl(httpConfig) + L"/stats");
     if (stats.status == 401 || stats.status == 403) {
         usbcopy::log::Engine::Instance().Write(L"测试连接失败：认证被拒绝（HTTP " +
-                                                   std::to_wstring(stats.status) + L"），请检查令牌/密码", true);
+                                                   std::to_wstring(stats.status) + L"），请检查访问令牌", true);
         if (serverStatus_ != nullptr) {
             SetWindowTextW(serverStatus_, L"状态：认证失败");
         }

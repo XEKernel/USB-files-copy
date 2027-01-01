@@ -28,7 +28,6 @@ struct Config {
     std::wstring baseUrl;
     std::wstring apiBasePath = L"/api/file";
     std::wstring apiToken;
-    std::wstring password;
     bool validateCertificate = true;
     int timeoutSeconds = 30;
     int chunkSizeBytes = 1024 * 1024;

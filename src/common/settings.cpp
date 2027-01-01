@@ -169,7 +169,6 @@ void ApplyXmlSettings(const xml::Node& root, AppSettings& settings) {
         ApplyXmlElement(*server, L"ServerAddress", settings.server.serverAddress);
         ApplyXmlElement(*server, L"Port", settings.server.port);
         ApplyXmlElement(*server, L"UseHttps", settings.server.useHttps);
-        ApplyXmlSecret(*server, L"Password", settings.server.password);
         ApplyXmlSecret(*server, L"ApiToken", settings.server.apiToken);
         ApplyXmlElement(*server, L"RemoteRootPath", settings.server.remoteRootPath);
         ApplyXmlElement(*server, L"ApiBasePath", settings.server.apiBasePath);
@@ -406,7 +405,6 @@ json::Value ToJson(const AppSettings& settings, bool includeServer) {
         server.Set(L"serverAddress", json::Value(settings.server.serverAddress));
         server.Set(L"port", json::Value(settings.server.port));
         server.Set(L"useHttps", json::Value(settings.server.useHttps));
-        server.Set(L"password", json::Value(EncryptSecret(settings.server.password)));
         server.Set(L"apiToken", json::Value(EncryptSecret(settings.server.apiToken)));
         server.Set(L"remoteRootPath", json::Value(settings.server.remoteRootPath));
         server.Set(L"apiBasePath", json::Value(settings.server.apiBasePath));
@@ -482,10 +480,6 @@ bool FromJson(const json::Value& root, AppSettings& settings, bool includeServer
                 settings.server.useHttps = server->GetBool(L"useHttps", settings.server.useHttps);
 
                 std::wstring plainText;
-                if (DecryptSecret(server->GetString(L"password"), plainText)) {
-                    settings.server.password = plainText;
-                }
-                plainText.clear();
                 if (DecryptSecret(server->GetString(L"apiToken"), plainText)) {
                     settings.server.apiToken = plainText;
                 }

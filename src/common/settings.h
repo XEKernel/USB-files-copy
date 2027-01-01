@@ -5,7 +5,8 @@
 //
 //  字段与默认值严格对齐 兼容性基线.md §1.1（43 个顶层）/ §1.2（ServerConfig 11 个）。
 //  持久化格式：settings.json（UTF-8、camelCase、原子替换）
-//  敏感字段：server.password / server.apiToken → DPAPI(CurrentUser) + Base64
+//  敏感字段：server.apiToken → DPAPI(CurrentUser) + Base64
+//  v1.8.0 起移除 Basic 密码（server.password）：只保留 Bearer 令牌认证
 //  兼容导入：首次启动检测 C# 版 settings.xml（见 §1.4(d)）
 // ============================================================================
 
@@ -26,8 +27,7 @@ struct ServerConfig {
     std::wstring serverAddress;
     int port = 443;
     bool useHttps = true;
-    std::wstring password;  // 内存中为明文；落盘时 DPAPI + Base64
-    std::wstring apiToken;  // 同上
+    std::wstring apiToken;  // 内存中为明文；落盘时 DPAPI + Base64
     std::wstring remoteRootPath = L"/";
     std::wstring apiBasePath = L"/api/file";
     bool validateCertificate = true;

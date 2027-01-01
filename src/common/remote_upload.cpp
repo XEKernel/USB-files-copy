@@ -18,7 +18,6 @@ http::Config ToHttp(const Config& config) {
     c.baseUrl = config.baseUrl;
     c.apiBasePath = config.apiBasePath;
     c.apiToken = config.apiToken;
-    c.password = config.password;
     c.validateCertificate = config.validateCertificate;
     c.timeoutSeconds = config.timeoutSeconds;
     return c;
@@ -209,7 +208,7 @@ Result TestConnection(const Config& config) {
     Result result;
     http::Config httpConfig = ToHttp(config);
     httpConfig.apiToken.clear();
-    httpConfig.password.clear();   // 健康检查免认证
+    httpConfig.apiToken.clear();   // 健康检查免认证
     http::Client client(httpConfig);
     const http::Response response = client.Get(http::HealthUrl(httpConfig));
     result.ok = response.ok();

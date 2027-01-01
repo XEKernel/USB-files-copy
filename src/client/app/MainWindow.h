@@ -93,7 +93,6 @@ enum ControlId : int {
     ID_SRV_ADDRESS = 1302,
     ID_SRV_PORT = 1303,
     ID_SRV_TOKEN = 1304,
-    ID_SRV_PASSWORD = 1305,
     ID_SRV_HTTPS = 1306,
     ID_SRV_CHUNKED = 1307,
     ID_SRV_CHUNK_SIZE = 1308,

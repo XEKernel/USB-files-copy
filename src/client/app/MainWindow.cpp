@@ -38,7 +38,7 @@ constexpr int kMaxLogLines = 900;
 constexpr const wchar_t* kAppTitle = L"U盘文件复制器";
 constexpr const wchar_t* kAppVersion = L"1.8.0";
 constexpr const wchar_t* kGithubUrl = L"https://github.com/XEKernel/USB-files-copy";
-constexpr const wchar_t* kBilibiliUrl = L"https://space.bilibili.com/3493093313707357";
+constexpr const wchar_t* kBilibiliUrl = L"https://space.bilibili.com/3493115711196019";
 
 
 const wchar_t* const kSpeedOptions[] = { L"1 MB/s", L"2 MB/s", L"5 MB/s", L"10 MB/s" };
@@ -683,9 +683,9 @@ void MainWindow::CreateAdvancedPage() {
 
     // ---- 说明（填满剩余空间，避免底部大片空白）----
     AddGroup(L"说明", 0, 364, kPageW, 166);
-    AddLabel(L"• 以上选项在接入后端后生效；本版本仅验证界面布局与交互。", 12, 386, 760, 18);
-    AddLabel(L"• 键盘快捷键：U → S → B 唤起窗口，连按 5 次 ESC 退出（待接入）。", 12, 406, 760, 18);
-    AddLabel(L"• 配置持久化（原子写入 / 可写目录回退）将在 M1 公共库完成后接入。", 12, 426, 780, 18);
+    AddLabel(L"• 以上选项修改后自动保存（600ms 防抖），也可点主界面「保存设置」立即落盘。", 12, 386, 800, 18);
+    AddLabel(L"• 键盘快捷键：U → S → B 唤起窗口，3 秒内连按 5 次 ESC 退出。", 12, 406, 760, 18);
+    AddLabel(L"• 配置文件 settings.json（原子写入 / 可写目录回退），可导入旧版 settings.xml。", 12, 426, 800, 18);
     AddLabel(L"• 日志窗口保留最近 900 行（与 C# 版一致），逐行滚动丢弃最早内容。", 12, 446, 820, 18);
     AddLabel(L"• 白名单按卷序列号匹配，可在资源管理器「属性 → 硬件」中查看。", 12, 466, 800, 18);
     AddLabel(L"• 反向复制会把目标目录的文件写回 U 盘，请确认不会覆盖重要数据。", 12, 486, 820, 18);
@@ -713,15 +713,11 @@ void MainWindow::CreateServerPage() {
         AddLabel(L"访问令牌", 12, 124, 90, 18);
         AddEdit(ID_SRV_TOKEN, L"", 110, 122, 444, 22, ES_PASSWORD);
 
-        AddLabel(L"Basic 密码", 12, 152, 90, 18);
-        AddEdit(ID_SRV_PASSWORD, L"", 110, 150, 300, 22, ES_PASSWORD);
-        AddLabel(L"（令牌与密码二选一）", 426, 152, 200, 18);
-
-        AddCheck(L"启用 HTTPS", ID_SRV_HTTPS, true, 12, 180, 140, 20);
-        AddCheck(L"分块上传（断点续传）", ID_SRV_CHUNKED, true, 170, 180, 280, 20);
-        AddLabel(L"分块大小", 460, 182, 64, 18);
-        AddEdit(ID_SRV_CHUNK_SIZE, L"1", 528, 178, 50, 22, ES_NUMBER);
-        AddLabel(L"MB", 584, 182, 30, 18);
+        AddCheck(L"启用 HTTPS", ID_SRV_HTTPS, true, 12, 152, 140, 20);
+        AddCheck(L"分块上传（断点续传）", ID_SRV_CHUNKED, true, 170, 152, 280, 20);
+        AddLabel(L"分块大小", 460, 154, 64, 18);
+        AddEdit(ID_SRV_CHUNK_SIZE, L"1", 528, 150, 50, 22, ES_NUMBER);
+        AddLabel(L"MB", 584, 154, 30, 18);
     }
 
     // ---- 连接测试 ----
@@ -732,7 +728,7 @@ void MainWindow::CreateServerPage() {
 
     // ---- 说明 ----
     AddGroup(L"说明", 0, 316, kPageW, 214);
-    AddLabel(L"• 上传功能尚未接入（WinHTTP 模块在 M4 实现）。", 12, 338, 760, 18);
+    AddLabel(L"• 服务器模式通过 WinHTTP 上传（整文件 / 分块断点续传），仅使用访问令牌认证。", 12, 338, 800, 18);
     AddLabel(L"• 令牌不再以明文写入仓库：服务端 appsettings 已移出版本控制。", 12, 360, 820, 18);
     AddLabel(L"• 连接测试将访问受保护的 /api/file/stats 以验证令牌有效性。", 12, 382, 820, 18);
     AddLabel(L"• 切换「保存到本地目录」时，下方服务器参数会自动置灰。", 12, 404, 800, 18);
@@ -743,7 +739,7 @@ void MainWindow::CreateServerPage() {
     // 交给统一启用/禁用逻辑（默认本地模式 → 服务器参数不可编辑）
     serverConfigCtrls_ = {
         Control(ID_SRV_ADDRESS), Control(ID_SRV_PORT),
-        Control(ID_SRV_TOKEN), Control(ID_SRV_PASSWORD),
+        Control(ID_SRV_TOKEN),
         Control(ID_SRV_HTTPS), Control(ID_SRV_CHUNKED),
         Control(ID_SRV_CHUNK_SIZE), Control(ID_SRV_TEST),
         Control(ID_SRV_BROWSE),
@@ -991,17 +987,19 @@ void MainWindow::OnCommand(int id, int /*code*/) {
 
     case ID_SRV_BROWSE: {
         ReadSettingsFromControls();
+        if (appSettings_.server.serverAddress.empty()) {
+            usbcopy::log::Engine::Instance().Write(L"浏览远程目录：请先填写服务器地址与端口", true);
+            if (serverStatus_ != nullptr) {
+                SetWindowTextW(serverStatus_, L"状态：请先填写服务器地址");
+            }
+            break;
+        }
         usbcopy::remote::Config config;
         config.baseUrl = appSettings_.server.BaseUrl();
         config.apiBasePath = appSettings_.server.apiBasePath;
         config.apiToken = appSettings_.server.apiToken;
-        config.password = appSettings_.server.password;
         config.validateCertificate = appSettings_.server.validateCertificate;
         config.timeoutSeconds = appSettings_.server.timeoutSeconds;
-        if (config.baseUrl.empty()) {
-            usbcopy::log::Engine::Instance().Write(L"浏览远程目录：未填写服务器地址", true);
-            break;
-        }
         usbcopy::app::ShowRemoteBrowser(hwnd_, instance_, config);
         break;
     }

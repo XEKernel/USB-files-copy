@@ -198,7 +198,6 @@ def expected_fields(target: str) -> dict:
         "ServerAddress": "192.0.2.77",
         "Port": "8443",
         "UseHttps": "0",
-        "Password": PASSWORD,
         "ApiToken": TOKEN,
         "SaveLocation": "0",
         "ShowCompletionNotify": "0",

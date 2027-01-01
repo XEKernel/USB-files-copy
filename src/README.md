@@ -1,10 +1,11 @@
 # C++ / Win32 客户端（重构中）
 
-当前状态：**M1–M6 完成** —— 客户端 + HTTP.sys 服务端 + 三产物打包（`tools/package_cpp.ps1`）全部接通。
-服务端含核心端点 / 搜索 / 回收站 / ZIP / 审计 / 极简 Web 页，**SQLite 文件索引已接入**（`fileindex.db`，启动后台重建 + 增删改增量同步，见下文「服务端文件索引」）。
+当前状态：**M1–M6 完成**（**v1.8.0 测试版 / Pre-release**）—— 客户端 + HTTP.sys 服务端 + 三产物打包（`tools/package_cpp.ps1`）全部接通。
+服务端含核心端点 / 搜索 / 回收站 / ZIP / 审计 / **内嵌旧版完整 Web 管理面板**，**SQLite 文件索引已接入**（`fileindex.db`，启动后台重建 + 增删改增量同步，见下文「服务端文件索引」）。
+鉴权只保留 **Bearer 访问令牌**（Basic 密码已移除）；`server.json` 的 `tokens` 会生效，未配置令牌时拒绝启动。
 CI：`.github/workflows/build.yml` 在 `main` 推送时触发 `cpp` job（**全部 Action 为 Node 24 版本**；
 MSVC 环境由 runner 自带的 VS DevShell 初始化）：构建五变体 → 跑两套单测 → 打包 →
-上传 `UsbCopy-cpp-1.8.0` artifact 并**发布 GitHub Release `v1.8.0`**。
+上传 `UsbCopy-cpp-1.8.0` artifact 并更新 GitHub Release `v1.8.0`（当前标记为 **Pre-release 测试版**，`make_latest=false`）。
 旧版 .NET 的 `build` job 改为仅 `workflow_dispatch` 手动触发（不再随 main 推送自动发布）。
 重构分支 `cpp-rewrite` 上的 CI 实跑记录（该分支已合并并删除）：run 53076095769（2027-01-01，3m41s，全绿）。
 
@@ -23,8 +24,8 @@ MSVC 环境由 runner 自带的 VS DevShell 初始化）：构建五变体 → �
 .\build.ps1                 # 完整版    → out\bin\release\UsbCopy.exe
 .\build.ps1 -Lite           # 单机版    → out\bin\release-lite\UsbCopyLite.exe
 .\build.ps1 -Config debug   # 调试版（/Od /Zi + PDB）
-.\build.ps1 -Tests          # M1 测试   → out\bin\release-tests\m1_tests.exe（804 项）
-.\build.ps1 -Tests -Lite    # 单机版测试 → out\bin\release-tests-lite\（793 项，验 server 裁剪）
+.\build.ps1 -Tests          # M1 测试   → out\bin\release-tests\m1_tests.exe（800 项）
+.\build.ps1 -Tests -Lite    # 单机版测试 → out\bin\release-tests-lite\（790 项，验 server 裁剪）
 .\build.ps1 -Tests -Run     # 构建并直接跑测试
 .\build.ps1 -Lite -Run      # 构建并启动
 .\build.ps1 -TestDrive     # 测试专用：允许把 USBCOPY_TEST_REMOVABLE 指定的固定盘当可移动盘
@@ -97,6 +98,7 @@ src/
   server/
     main.cpp              HTTP.sys 服务端（端点/鉴权/回收站/ZIP/审计/Web 首页；端点清单见文件头）
     file_index.h/.cpp     SQLite 文件索引（Win10+ 自带 winsqlite3.dll）：启动后台重建 + 增量同步
+    web_assets.h/.cpp     内嵌旧版 Web 管理面板（由 Server/wwwroot 的 index.html/style.css/app.js 原样生成）
 build.ps1                 编译 + 资源 + 链接（不依赖 CMake / nmake）
 tools/
   interop/
@@ -136,6 +138,13 @@ tools/
   引擎必须用 `file_filter::CollectMatchedNames` 在**目录内取并集**，不要写嵌套 for。
 - **取消单独成一个 action**（D38）：C# 把 `OperationCanceledException` 吞成 `fail`，
   C++ 输出 `action=cancel` + `skipReason=cancelled`（计数仍算 failure，与 C# 数字一致）。
+- **服务端 Web 面板**：`GET /`、`/css/style.css`、`/js/app.js` 直接返回内嵌的旧版 `Server/wwwroot` 资源（免认证），
+  行为对齐旧 .NET 服务端：`list` 返回 `{total,page,pageSize,items:[{path,name,sizeBytes,lastWriteTimeUtc,isDirectory}]}`
+  （目录项 path 带尾 `/`、目录在前按名排序；`recursive=true` 只列文件；分页 `page/pageSize≤1000`）；
+  `stats` 补 `availableDiskMB/totalDiskMB/pendingChunks`；`POST /api/file/cleanup` 实际清理过期分块并返回 `cleanedChunks`；
+  `POST /api/file/download-zip` 接收 `{paths:[...]}`（store 模式，最多 200 项 / 1GB，条目名过滤 `..`）；
+  回收站列表返回 `.trash/<路径>` 与 `sizeBytes/lastWriteTimeUtc`，`restore` 接受 `.trash/` 前缀。
+  控制台输出：控制台用 `WriteConsoleW`（解决中文变 `????`），重定向时写 UTF-8。
 - **DPAPI**：`CryptProtectData(CurrentUser)` + 固定 entropy（`U盘文件复制器_SALT_2024` 的 UTF-8，
   29 字节），密文以 **Base64** 存盘，与 C# 版可互相解密。
   改这块后必须跑 `tools\interop\verify_dpapi_settings.py`（让 C# 版真实参与一次加解密）。

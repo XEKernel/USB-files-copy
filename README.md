@@ -6,9 +6,9 @@
 
 
 > [!IMPORTANT]
-> **C++/Win32 重构已完成（v1.8.0）** —— 当前发行版为纯 C++/Win32 重写的三产物
+> **C++/Win32 重构已完成（v1.8.0 测试版 / Pre-release）** —— 当前发行版为纯 C++/Win32 重写的三产物
 > （`UsbCopy.exe` 完整版 / `UsbCopyLite.exe` 单机版 / `UsbCopyServer.exe` 服务端，均为单 exe、无 .NET 依赖）。
-> 请从 [Releases](https://github.com/XEKernel/USB-files-copy/releases) 下载最新构建；
+> 目前以**测试版（预发布）**发布，欢迎反馈问题；请从 [Releases](https://github.com/XEKernel/USB-files-copy/releases) 下载；
 > 重构版的构建、验证与设计说明见 [`src/README.md`](src/README.md)。
 >
 > 旧版 .NET 实现（v1.7.2.0 及之前）仍保留在 `Client/`、`Server/` 目录中，可在 Actions 里手动触发
@@ -77,7 +77,7 @@ U盘文件自动备份工具，支持本地存储和远程服务器双模式，�
 > 不随包分发第三方文件；服务端其余行为与旧 .NET 服务端协议对齐（`search` 响应为
 > `{total,page,pageSize,items}`，`stats` 同时保留新旧字段）。
 
-## C++/Win32 重构版（v1.8.0，当前发行版）
+## C++/Win32 重构版（v1.8.0 测试版，当前发行版）
 
 | 产物 | 文件 | 说明 |
 |---|---|---|
@@ -89,7 +89,8 @@ U盘文件自动备份工具，支持本地存储和远程服务器双模式，�
 - 快速开始：解压 `UsbCopy-cpp-<版本>.zip` → 客户端直接运行 exe；
   服务端以管理员身份运行 `UsbCopyServer.exe --port 5088 --root Storage --token <令牌>`，
   Web 首页 `http://localhost:5088/`
-- 配置：客户端 `settings.json`（可一次性导入旧版 `settings.xml`）；令牌/密码与旧版同为 DPAPI 密文
+- 配置：客户端 `settings.json`（可一次性导入旧版 `settings.xml`）；访问令牌为 DPAPI 密文；
+  服务端只认证 **Bearer 访问令牌**（`server.json` 的 `tokens`；Basic 密码已移除），Web 面板为旧版完整面板
 - 详细构建、验证、设计说明与已知限制：[`src/README.md`](src/README.md)
 
 ## 核心功能
@@ -266,7 +267,7 @@ dotnet run
 
 ## 技术栈
 
-**C++/Win32 重构版（v1.8.0，当前发行版）**
+**C++/Win32 重构版（v1.8.0 测试版，当前发行版）**
 
 | 层级 | 技术 |
 |------|------|
@@ -286,18 +287,20 @@ dotnet run
 
 ## 更新历史
 
-### v1.8.0（2027-01-01）—— C++/Win32 重构版
+### v1.8.0（2027-01-01，测试版）—— C++/Win32 重构版
 完整说明见 [Release v1.8.0](https://github.com/XEKernel/USB-files-copy/releases/tag/v1.8.0) 与 [`src/README.md`](src/README.md)。
+**当前为预发布测试版（Pre-release）**，仍有缺陷待修，问题收敛后再发布正式版。
 
 - **全部重写为 C++/Win32**：客户端 / 单机版 / 服务端均为单 exe（静态 CRT，无 .NET 依赖），
   服务端从 ASP.NET Core 改为 HTTP.sys 原生服务
 - 客户端功能对齐并修复旧版缺陷：模式重叠去重、长卷标保留序列号、取消单独成 action、
   写回源文件 mtime、拔插重置限速窗口、限速 + 分块上传兼容
-- 服务端：全量 HTTP 端点（上传/分块/合并/下载/搜索/回收站/ZIP/统计/审计）、Bearer·Basic 鉴权、
+- 服务端：全量 HTTP 端点（上传/分块/合并/下载/搜索/回收站/ZIP/统计/审计）、仅 Bearer 令牌鉴权（Basic 密码已移除）、
   **SQLite 文件索引**（`fileindex.db`，系统自带 `winsqlite3.dll`；后台重建 + 增量同步 + 回退扫描）、
-  极简 Web 首页
+  **内嵌旧版完整 Web 管理面板**（浏览/上传/搜索/回收站/统计/预览/ZIP 打包）、
+  修复 `server.json` 的 `tokens` 未被读取、服务端控制台中文乱码、远程浏览窗口字体/错误提示
 - CI：Node 24 Actions，`main` 推送自动构建 + 单测 + 打包 + 发布 Release
-- 已知限制：仅 Windows 10+ x64；服务端 Web 面板为极简版；详见 Release 说明
+- 已知限制：仅 Windows 10+ x64；详见 Release 说明
 
 ### v1.7.1（2026-09-13）
 **Bug 修复**
@@ -393,4 +396,4 @@ MIT License
 ---
 
 *最后更新：2027年1月*
-*版本：v1.8.0（C++/Win32 重构版）*（完整更新记录见 [Releases](https://github.com/XEKernel/USB-files-copy/releases)）
+*版本：v1.8.0 测试版（C++/Win32 重构版）*（完整更新记录见 [Releases](https://github.com/XEKernel/USB-files-copy/releases)）

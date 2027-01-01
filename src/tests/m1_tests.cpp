@@ -522,7 +522,6 @@ settings::AppSettings MakeFeatureSettings() {
     s.server.serverAddress = L"192.0.2.10";
     s.server.port = 8443;
     s.server.useHttps = false;
-    s.server.password = L"p@ss中文";
     s.server.apiToken = L"tok-abc-123";
     s.server.remoteRootPath = L"/root";
     s.server.apiBasePath = L"/api/x";
@@ -583,7 +582,6 @@ void CompareAllFields(const settings::AppSettings& a, const settings::AppSetting
         CHECK_TEXT(a.server.serverAddress, b.server.serverAddress);
         CHECK_INT(a.server.port, b.server.port);
         CHECK_INT(a.server.useHttps, b.server.useHttps);
-        CHECK_TEXT(a.server.password, b.server.password);
         CHECK_TEXT(a.server.apiToken, b.server.apiToken);
         CHECK_TEXT(a.server.remoteRootPath, b.server.remoteRootPath);
         CHECK_TEXT(a.server.apiBasePath, b.server.apiBasePath);
@@ -653,7 +651,6 @@ void TestSettingsDefaults() {
     CHECK(s.server.serverAddress.empty());
     CHECK_INT(s.server.port, 443);
     CHECK(s.server.useHttps);
-    CHECK(s.server.password.empty());
     CHECK(s.server.apiToken.empty());
     CHECK_TEXT(s.server.remoteRootPath, L"/");
     CHECK_TEXT(s.server.apiBasePath, L"/api/file");
@@ -752,12 +749,13 @@ void TestSettingsPersistence(const std::wstring& root) {
     const json::Value* serverNode = full.Find(L"server");
     CHECK(serverNode != nullptr);
     if (serverNode != nullptr) {
-        CHECK_INT(serverNode->Size(), 11);
+        CHECK_INT(serverNode->Size(), 10);   // v1.8.0：password 已移除
     }
-    // 两个 DPAPI 字段必须以密文形式出现（不是明文）
-    const std::wstring storedPassword = serverNode != nullptr ? serverNode->GetString(L"password") : L"";
-    CHECK(!storedPassword.empty());
-    CHECK(storedPassword != L"p@ss中文");
+    // DPAPI 字段（apiToken）必须以密文形式出现（不是明文）；password 字段已移除
+    CHECK(serverNode != nullptr && serverNode->Find(L"password") == nullptr);
+    const std::wstring storedToken = serverNode != nullptr ? serverNode->GetString(L"apiToken") : L"";
+    CHECK(!storedToken.empty());
+    CHECK(storedToken != L"tok-abc-123");
 
     // 落盘为 UTF-8 camelCase
     const std::string bytes = ReadAllBytes(savePath);
@@ -918,7 +916,6 @@ void TestSettingsXmlImport(const std::wstring& root) {
         CHECK_TEXT(importedSettings.server.serverAddress, L"10.0.0.5");
         CHECK_INT(importedSettings.server.port, 9443);
         CHECK(!importedSettings.server.useHttps);
-        CHECK_TEXT(importedSettings.server.password, L"legacy-pass"); // DPAPI 已解密
         CHECK_TEXT(importedSettings.server.apiToken, L"legacy-token");
         CHECK_INT(importedSettings.server.chunkSizeBytes, 1048576);
         CHECK_INT(importedSettings.saveLocation, 1);
@@ -926,7 +923,6 @@ void TestSettingsXmlImport(const std::wstring& root) {
         // 单机版导入：即便 XML 里有 server，也必须被强制回落（基线 §8）
         CHECK(importedSettings.server.serverAddress.empty());
         CHECK_INT(importedSettings.server.port, 443);
-        CHECK(importedSettings.server.password.empty());
         CHECK_INT(importedSettings.saveLocation, 0);
         CHECK(!importedSettings.useChunkedUpload);
     }
@@ -985,7 +981,6 @@ void TestLocalOnly() {
     CHECK(!s.useChunkedUpload);
     CHECK_INT(s.server.port, 443);
     CHECK(s.server.useHttps);
-    CHECK(s.server.password.empty());
     CHECK(s.server.apiToken.empty());
     CHECK(s.server.serverAddress.empty());
 
@@ -1754,8 +1749,7 @@ int RunImportProbe(const std::wstring& xmlPath) {
     std::printf("ServerAddress=%s\nPort=%d\nUseHttps=%d\n",
                 util::ToUtf8(s.server.serverAddress).c_str(), s.server.port,
                 s.server.useHttps ? 1 : 0);
-    std::printf("Password=%s\nApiToken=%s\n", util::ToUtf8(s.server.password).c_str(),
-                util::ToUtf8(s.server.apiToken).c_str());
+    std::printf("ApiToken=%s\n", util::ToUtf8(s.server.apiToken).c_str());
     std::printf("RemoteRootPath=%s\nApiBasePath=%s\n",
                 util::ToUtf8(s.server.remoteRootPath).c_str(),
                 util::ToUtf8(s.server.apiBasePath).c_str());

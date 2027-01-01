@@ -14,43 +14,6 @@ namespace {
 
 const wchar_t* const kWinHttpDll = L"winhttp.dll";
 
-std::wstring Utf8ToWide(const std::string& text) {
-    if (text.empty()) {
-        return std::wstring();
-    }
-    const int count = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
-                                          nullptr, 0);
-    std::wstring out(static_cast<size_t>(count), 0);
-    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), count);
-    return out;
-}
-
-std::string Base64(const std::string& input) {
-    static const char* kTable =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    size_t i = 0;
-    while (i + 2 < input.size()) {
-        const unsigned char a = static_cast<unsigned char>(input[i]);
-        const unsigned char b = static_cast<unsigned char>(input[i + 1]);
-        const unsigned char c = static_cast<unsigned char>(input[i + 2]);
-        out.push_back(kTable[a >> 2]);
-        out.push_back(kTable[((a & 3) << 4) | (b >> 4)]);
-        out.push_back(kTable[((b & 15) << 2) | (c >> 6)]);
-        out.push_back(kTable[c & 63]);
-        i += 3;
-    }
-    if (i < input.size()) {
-        const unsigned char a = static_cast<unsigned char>(input[i]);
-        const unsigned char b = (i + 1 < input.size()) ? static_cast<unsigned char>(input[i + 1]) : 0;
-        out.push_back(kTable[a >> 2]);
-        out.push_back(kTable[((a & 3) << 4) | (b >> 4)]);
-        out.push_back(i + 1 < input.size() ? kTable[(b & 15) << 2] : '=');
-        out.push_back('=');
-    }
-    return out;
-}
-
 struct ParsedUrl {
     std::wstring host;
     unsigned short port = 0;
@@ -207,13 +170,10 @@ Response Client::Send(const wchar_t* verb, const std::wstring& url, const void* 
         return response;
     }
 
-    // ---- 认证头（与 NetworkHelper.GetClient 一致：Bearer 优先，否则 Basic）----
+    // ---- 认证头：仅 Bearer Token（Basic 密码认证已在 v1.8.0 移除）----
     std::wstring headers;
     if (!config_.apiToken.empty()) {
         headers += L"Authorization: Bearer " + config_.apiToken + L"\r\n";
-    } else if (!config_.password.empty()) {
-        const std::string raw = "usercopy:" + util::ToUtf8(config_.password);
-        headers += L"Authorization: Basic " + Utf8ToWide(Base64(raw)) + L"\r\n";
     }
     if (size > 0 || wcscmp(verb, L"PUT") == 0 || wcscmp(verb, L"POST") == 0) {
         headers += L"Content-Type: application/octet-stream\r\n";

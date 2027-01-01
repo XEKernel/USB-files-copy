@@ -1,9 +1,10 @@
 // ============================================================================
 //  UsbCopyServer —— M5 服务端（HTTP.sys 内核驱动，无第三方库）
 //
-//  配置：同目录 server.json（缺省值见 LoadConfig），或环境变量覆盖：
+//  配置：同目录 server.json（port / root / tokens；缺省值见 LoadConfig），或环境变量覆盖：
 //    USBCOPY_SERVER_PORT / USBCOPY_SERVER_ROOT / USBCOPY_SERVER_TOKENS（逗号分隔）
-//  端点（与现有 .NET 服务端对齐；鉴权：Bearer 或 Basic("usercopy:<pw>")）
+//  鉴权：仅 Bearer Token（Basic 密码认证已在 v1.8.0 移除；至少需配置一个令牌）
+//  Web 面板：内嵌旧版管理面板（index.html / css / js），浏览器访问 <base>/ 即可
 //    GET  /api/health                         免认证
 //    GET  /api/file/stats
 //    HEAD/PUT/DELETE /api/file/file?path=
@@ -31,6 +32,7 @@
 #include "path_util.h"
 #include "settings.h"
 #include "volume.h"
+#include "web_assets.h"
 #include "win_util.h"
 
 #pragma comment(lib, "httpapi.lib")
@@ -41,18 +43,34 @@ struct Config {
     unsigned short port = 5088;
     std::wstring root = L"Storage";
     std::vector<std::wstring> tokens;
-    std::vector<std::wstring> passwords;
 };
 
 Config g_config;
 std::wstring g_rootAbs;
 usbcopy::server::FileIndex g_index;
 
+// 控制台/重定向统一输出：控制台用 WriteConsoleW（Unicode 直出，不再出现 ????），
+// 重定向到文件/管道时写 UTF-8（避免 CRT locale 把中文变成 '?'）
+void WriteConsoleLine(const std::wstring& line) {
+    const HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (out == nullptr || out == INVALID_HANDLE_VALUE) return;
+    DWORD mode = 0;
+    if (GetConsoleMode(out, &mode)) {
+        DWORD written = 0;
+        WriteConsoleW(out, line.c_str(), static_cast<DWORD>(line.size()), &written, nullptr);
+    } else {
+        const std::string utf8 = util::ToUtf8(line);
+        DWORD written = 0;
+        WriteFile(out, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
+    }
+}
+
 void LogLine(const std::wstring& text) {
     SYSTEMTIME t{};
     GetLocalTime(&t);
-    std::wprintf(L"[%02u:%02u:%02u] %ls\n", t.wHour, t.wMinute, t.wSecond, text.c_str());
-    std::fflush(stdout);
+    wchar_t head[24]{};
+    swprintf_s(head, L"[%02u:%02u:%02u] ", t.wHour, t.wMinute, t.wSecond);
+    WriteConsoleLine(std::wstring(head) + text + L"\n");
 }
 
 void LoadConfig() {
@@ -66,8 +84,18 @@ void LoadConfig() {
         std::wstring error;
         if (usbcopy::json::LoadFile(cfgPath, root, &error) && root.IsObject()) {
             g_config.port = static_cast<unsigned short>(root.GetInt(L"port", 5088));
-            const std::wstring r = root.GetString(L"root", L"Storage");
-            g_config.root = r;
+            g_config.root = root.GetString(L"root", L"Storage");
+            // tokens 数组（修复：此前漏读 server.json 的 tokens，只能靠 --token / 环境变量）
+            if (const usbcopy::json::Value* tokens = root.Find(L"tokens")) {
+                if (tokens->IsArray()) {
+                    for (size_t i = 0; i < tokens->Size(); ++i) {
+                        const usbcopy::json::Value& item = tokens->At(i);
+                        if (item.IsString() && !item.AsString().empty()) {
+                            g_config.tokens.push_back(item.AsString());
+                        }
+                    }
+                }
+            }
         }
     }
     wchar_t env[4096]{};
@@ -225,52 +253,17 @@ Reply JsonError(USHORT status, const std::wstring& message) {
     return r;
 }
 
-std::string Base64Decode(const std::string& in) {
-    auto val = [](char c) -> int {
-        if (c >= 'A' && c <= 'Z') return c - 'A';
-        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-        if (c >= '0' && c <= '9') return c - '0' + 52;
-        if (c == '+') return 62;
-        if (c == '/') return 63;
-        return -1;
-    };
-    std::string out;
-    int buf = 0, bits = 0;
-    for (char c : in) {
-        if (c == '=') break;
-        const int v = val(c);
-        if (v < 0) continue;
-        buf = (buf << 6) | v;
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            out.push_back(static_cast<char>((buf >> bits) & 0xFF));
-        }
-    }
-    return out;
-}
-
 std::wstring Lower(std::wstring s) {
     for (auto& c : s) c = static_cast<wchar_t>(towlower(c));
     return s;
 }
 
 bool Authorized(const std::wstring& header) {
-    if (g_config.tokens.empty() && g_config.passwords.empty()) return true;   // 未配置令牌：与 C# 拒绝启动不同，这里仅本地测试用
+    // 仅 Bearer Token（Basic 密码认证已移除；启动时保证 tokens 非空）
     const std::wstring lower = Lower(header);
-    if (lower.rfind(L"bearer ", 0) == 0) {
-        const std::wstring token = header.substr(7);
-        return std::find(g_config.tokens.begin(), g_config.tokens.end(), token) != g_config.tokens.end();
-    }
-    if (lower.rfind(L"basic ", 0) == 0) {
-        const std::string decoded = Base64Decode(WideToUtf8(header.substr(6)));
-        const std::wstring text(decoded.begin(), decoded.end());
-        const size_t colon = text.find(L':');
-        if (colon == std::wstring::npos) return false;
-        const std::wstring pw = text.substr(colon + 1);
-        return std::find(g_config.passwords.begin(), g_config.passwords.end(), pw) != g_config.passwords.end();
-    }
-    return false;
+    if (lower.rfind(L"bearer ", 0) != 0) return false;
+    const std::wstring token = header.substr(7);
+    return std::find(g_config.tokens.begin(), g_config.tokens.end(), token) != g_config.tokens.end();
 }
 
 long long FileSizeOf(const std::wstring& path) {
@@ -396,15 +389,119 @@ void CollectFiles(const std::wstring& dir, const std::wstring& rel,
     FindClose(h);
 }
 
-const char* kIndexHtml =
-    "<!doctype html><html><head><meta charset='utf-8'><title>UsbCopy Server</title>"
-    "<style>body{font-family:system-ui;margin:24px}button{padding:6px 12px}</style></head>"
-    "<body><h2>U盘文件复制器 服务端</h2>"
-    "<p>输入访问令牌后列出文件：</p><input id='t' placeholder='ApiToken' size='48'>"
-    "<button onclick='load()'>列出</button><pre id='out'></pre>"
-    "<script>async function load(){const t=document.getElementById('t').value;"
-    "const r=await fetch('/api/file/list?path=',{headers:{Authorization:'Bearer '+t}});"
-    "document.getElementById('out').textContent=await r.text();}</script></body></html>";
+// FILETIME → 旧服务端 UtcFormat（yyyy-MM-ddTHH:mm:ssZ，秒级）
+std::wstring UtcFormatFromFileTime(const FILETIME& ft) {
+    const std::wstring iso = usbcopy::server::FileIndex::FormatFileTimeUtc(ft);
+    if (iso.size() >= 19) return iso.substr(0, 19) + L"Z";
+    return iso;
+}
+
+// 未完成分块计数：递归找 *._chunks 目录，数其中的 *.part
+int CountPendingChunks(const std::wstring& dirAbs) {
+    int count = 0;
+    WIN32_FIND_DATAW data{};
+    HANDLE h = FindFirstFileExW(usbcopy::path::ToExtended(usbcopy::path::Combine(dirAbs, L"*")).c_str(),
+                                FindExInfoBasic, &data, FindExSearchNameMatch, nullptr,
+                                FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do {
+        const std::wstring name = data.cFileName;
+        if (name == L"." || name == L"..") continue;
+        if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+        if (Lower(name) == L".trash") continue;
+        const std::wstring full = usbcopy::path::Combine(dirAbs, name);
+        if (Lower(name).find(L"._chunks") != std::wstring::npos) {
+            WIN32_FIND_DATAW part{};
+            HANDLE ph = FindFirstFileW(usbcopy::path::ToExtended(usbcopy::path::Combine(full, L"*.part")).c_str(), &part);
+            if (ph != INVALID_HANDLE_VALUE) {
+                do {
+                    if ((part.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) ++count;
+                } while (FindNextFileW(ph, &part));
+                FindClose(ph);
+            }
+        } else if ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+            count += CountPendingChunks(full);
+        }
+    } while (FindNextFileW(h, &data));
+    FindClose(h);
+    return count;
+}
+
+// 清理过期分块：删除 *._chunks 目录里超过 hoursOld 小时的 *.part（hoursOld<=0 视为全部清理）
+int CleanupStaleChunks(const std::wstring& dirAbs, int hoursOld) {
+    int cleaned = 0;
+    FILETIME nowFt{};
+    GetSystemTimeAsFileTime(&nowFt);
+    ULARGE_INTEGER nowTicks{};
+    nowTicks.LowPart = nowFt.dwLowDateTime;
+    nowTicks.HighPart = nowFt.dwHighDateTime;
+    const unsigned long long cutoff =
+        hoursOld > 0 ? static_cast<unsigned long long>(hoursOld) * 3600ULL * 10000000ULL : 0;
+    WIN32_FIND_DATAW data{};
+    HANDLE h = FindFirstFileExW(usbcopy::path::ToExtended(usbcopy::path::Combine(dirAbs, L"*")).c_str(),
+                                FindExInfoBasic, &data, FindExSearchNameMatch, nullptr,
+                                FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do {
+        const std::wstring name = data.cFileName;
+        if (name == L"." || name == L"..") continue;
+        if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+        if (Lower(name) == L".trash") continue;
+        const std::wstring full = usbcopy::path::Combine(dirAbs, name);
+        if (Lower(name).find(L"._chunks") != std::wstring::npos) {
+            WIN32_FIND_DATAW part{};
+            HANDLE ph = FindFirstFileW(usbcopy::path::ToExtended(usbcopy::path::Combine(full, L"*.part")).c_str(), &part);
+            if (ph != INVALID_HANDLE_VALUE) {
+                do {
+                    if ((part.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+                    bool remove = cutoff == 0;
+                    if (!remove) {
+                        ULARGE_INTEGER ticks{};
+                        ticks.LowPart = part.ftLastWriteTime.dwLowDateTime;
+                        ticks.HighPart = part.ftLastWriteTime.dwHighDateTime;
+                        if (nowTicks.QuadPart > ticks.QuadPart &&
+                            nowTicks.QuadPart - ticks.QuadPart >= cutoff) {
+                            remove = true;
+                        }
+                    }
+                    if (remove) {
+                        const std::wstring partFull = usbcopy::path::Combine(full, part.cFileName);
+                        if (DeleteFileW(usbcopy::path::ToExtended(partFull).c_str())) ++cleaned;
+                    }
+                } while (FindNextFileW(ph, &part));
+                FindClose(ph);
+            }
+            RemoveDirectoryW(usbcopy::path::ToExtended(full).c_str());
+        } else if ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+            cleaned += CleanupStaleChunks(full, hoursOld);
+        }
+    } while (FindNextFileW(h, &data));
+    FindClose(h);
+    return cleaned;
+}
+
+// ZIP 条目名：去掉绝对路径与 ".." 段（防 zip-slip，对齐旧服务端 MakeZipEntryName）
+std::wstring MakeZipEntryName(const std::wstring& relativePath) {
+    std::wstring normalized = relativePath;
+    for (auto& ch : normalized) {
+        if (ch == L'\\') ch = L'/';
+    }
+    std::wstring out;
+    size_t start = 0;
+    while (start <= normalized.size()) {
+        const size_t slash = normalized.find(L'/', start);
+        const std::wstring seg = (slash == std::wstring::npos)
+            ? normalized.substr(start)
+            : normalized.substr(start, slash - start);
+        if (!seg.empty() && seg != L"." && seg != L".." && seg.find(L':') == std::wstring::npos) {
+            if (!out.empty()) out += L'/';
+            out += seg;
+        }
+        if (slash == std::wstring::npos) break;
+        start = slash + 1;
+    }
+    return out.empty() ? L"file" : out;
+}
 
 // ---- 核心处理（不含 HTTP 细节）----
 Reply Handle(const std::wstring& method, const std::wstring& path, const std::wstring& query,
@@ -418,7 +515,19 @@ Reply Handle(const std::wstring& method, const std::wstring& path, const std::ws
     if (path == L"/" || path == L"/index.html") {
         Reply r;
         r.contentType = "text/html; charset=utf-8";
-        r.body = kIndexHtml;
+        r.body = usbcopy::server::web::kIndexHtml;
+        return r;
+    }
+    if (path == L"/css/style.css") {
+        Reply r;
+        r.contentType = "text/css; charset=utf-8";
+        r.body = usbcopy::server::web::kStyleCss;
+        return r;
+    }
+    if (path == L"/js/app.js") {
+        Reply r;
+        r.contentType = "application/javascript; charset=utf-8";
+        r.body = usbcopy::server::web::kAppJs;
         return r;
     }
     if (!Authorized(authHeader)) {
@@ -443,14 +552,27 @@ Reply Handle(const std::wstring& method, const std::wstring& path, const std::ws
         }
         wchar_t mbBuf[64]{};
         swprintf_s(mbBuf, L"%.2f", static_cast<double>(total) / (1024.0 * 1024.0));
+        ULARGE_INTEGER freeAvail{}, totalDisk{}, totalFree{};
+        if (!GetDiskFreeSpaceExW(g_rootAbs.c_str(), &freeAvail, &totalDisk, &totalFree)) {
+            freeAvail.QuadPart = 0;
+            totalDisk.QuadPart = 0;
+        }
+        wchar_t availBuf[64]{};
+        wchar_t diskBuf[64]{};
+        swprintf_s(availBuf, L"%.2f", static_cast<double>(freeAvail.QuadPart) / (1024.0 * 1024.0));
+        swprintf_s(diskBuf, L"%.2f", static_cast<double>(totalDisk.QuadPart) / (1024.0 * 1024.0));
+        const int pendingChunks = CountPendingChunks(g_rootAbs);
         wchar_t buf[256];
         swprintf_s(buf, L"{\"fileCount\":%lld,\"totalBytes\":%lld,\"rootPath\":\"", files, total);
         Reply r;
-        // 前三个字段是 C++ 版既有输出；后三个字段对齐旧 .NET 服务端（C# 客户端/Web 面板读的是它们）
+        // 前三个字段是 C++ 版既有输出；其余字段对齐旧 .NET 服务端（Web 面板 / C# 客户端读它们）
         r.body = WideToUtf8(buf) + JsonEscape(g_rootAbs) + "\"" +
                  ",\"totalFiles\":" + std::to_string(files) +
                  ",\"totalSizeBytes\":" + std::to_string(total) +
-                 ",\"totalSizeMB\":" + WideToUtf8(mbBuf) + "}";
+                 ",\"totalSizeMB\":" + WideToUtf8(mbBuf) +
+                 ",\"availableDiskMB\":" + WideToUtf8(availBuf) +
+                 ",\"totalDiskMB\":" + WideToUtf8(diskBuf) +
+                 ",\"pendingChunks\":" + std::to_string(pendingChunks) + "}";
         return r;
     }
 
@@ -595,32 +717,104 @@ Reply Handle(const std::wstring& method, const std::wstring& path, const std::ws
         }
     }
 
-    // ---- list ----
+    // ---- list（旧 .NET 形状 {total,page,pageSize,items:[{path,name,sizeBytes,lastWriteTimeUtc,isDirectory}]}）----
     if (method == L"GET" && path == L"/api/file/list") {
         const std::wstring rel = QueryParam(query, L"path");
         std::wstring abs;
         if (!SafePath(rel, abs)) return JsonError(403, L"非法路径");
         if (!usbcopy::path::DirectoryExists(abs)) return JsonError(404, L"目录不存在");
-        std::string items;
-        WIN32_FIND_DATAW data{};
-        HANDLE h = FindFirstFileW(usbcopy::path::ToExtended(usbcopy::path::Combine(abs, L"*")).c_str(), &data);
-        if (h != INVALID_HANDLE_VALUE) {
+        const bool recursive = Lower(QueryParam(query, L"recursive")) == L"true";
+        int page = _wtoi(QueryParam(query, L"page").c_str());
+        int pageSize = _wtoi(QueryParam(query, L"pageSize").c_str());
+        if (page < 1) page = 1;
+        if (pageSize <= 0) pageSize = 100;
+        if (pageSize > 1000) pageSize = 1000;
+        const std::wstring baseRel = NormalizeRel(rel);
+
+        struct ListEntry {
+            std::wstring rel;
+            std::wstring name;
+            long long size = 0;
+            std::wstring lastWrite;
+            bool isDir = false;
+        };
+        std::vector<ListEntry> entries;
+
+        // 递归模式只列文件（与旧服务端 ListFilesAsync(recursive=true) 一致）
+        auto walkFiles = [&](auto&& self, const std::wstring& dirAbs,
+                             const std::wstring& relPrefix) -> void {
+            WIN32_FIND_DATAW data{};
+            HANDLE h = FindFirstFileExW(
+                usbcopy::path::ToExtended(usbcopy::path::Combine(dirAbs, L"*")).c_str(),
+                FindExInfoBasic, &data, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+            if (h == INVALID_HANDLE_VALUE) return;
             do {
                 const std::wstring name = data.cFileName;
                 if (name == L"." || name == L"..") continue;
                 if (usbcopy::server::IsExcludedEntryName(name)) continue;
-                const std::wstring full = usbcopy::path::Combine(abs, name);
-                usbcopy::volume::FileStat st;
-                usbcopy::volume::StatFile(full, st);
-                if (!items.empty()) items += ",";
-                const bool isDir = usbcopy::path::IsDirectory(full);
-                items += "{\"name\":\"" + JsonEscape(name) + "\",\"isDirectory\":" +
-                         (isDir ? "true" : "false") + ",\"size\":" + std::to_string(isDir ? 0 : st.size) + "}";
+                if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                    if ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+                        self(self, usbcopy::path::Combine(dirAbs, name),
+                             relPrefix.empty() ? name : (relPrefix + L"/" + name));
+                    }
+                    continue;
+                }
+                ListEntry e;
+                e.rel = relPrefix.empty() ? name : (relPrefix + L"/" + name);
+                e.name = name;
+                e.size = (static_cast<long long>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+                e.lastWrite = UtcFormatFromFileTime(data.ftLastWriteTime);
+                entries.push_back(std::move(e));
             } while (FindNextFileW(h, &data));
             FindClose(h);
+        };
+
+        if (recursive) {
+            walkFiles(walkFiles, abs, baseRel);
+        } else {
+            WIN32_FIND_DATAW data{};
+            HANDLE h = FindFirstFileExW(
+                usbcopy::path::ToExtended(usbcopy::path::Combine(abs, L"*")).c_str(),
+                FindExInfoBasic, &data, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+            if (h != INVALID_HANDLE_VALUE) {
+                do {
+                    const std::wstring name = data.cFileName;
+                    if (name == L"." || name == L"..") continue;
+                    if (usbcopy::server::IsExcludedEntryName(name)) continue;
+                    ListEntry e;
+                    e.name = name;
+                    e.isDir = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                    e.rel = baseRel.empty() ? name : (baseRel + L"/" + name);
+                    e.size = e.isDir ? 0
+                                     : ((static_cast<long long>(data.nFileSizeHigh) << 32) | data.nFileSizeLow);
+                    e.lastWrite = UtcFormatFromFileTime(data.ftLastWriteTime);
+                    if (e.isDir) e.rel += L"/";   // 旧服务端目录 path 带尾 '/'
+                    entries.push_back(std::move(e));
+                } while (FindNextFileW(h, &data));
+                FindClose(h);
+            }
+        }
+        std::sort(entries.begin(), entries.end(), [](const ListEntry& a, const ListEntry& b) {
+            if (a.isDir != b.isDir) return a.isDir;   // 目录在前
+            return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+        });
+        const long long total = static_cast<long long>(entries.size());
+        const size_t offset = static_cast<size_t>(page - 1) * static_cast<size_t>(pageSize);
+        std::string items;
+        if (offset < entries.size()) {
+            const size_t last = (std::min)(entries.size(), offset + static_cast<size_t>(pageSize));
+            for (size_t i = offset; i < last; ++i) {
+                const ListEntry& e = entries[i];
+                if (!items.empty()) items += ",";
+                items += "{\"path\":\"" + JsonEscape(e.rel) + "\",\"name\":\"" + JsonEscape(e.name) +
+                         "\",\"sizeBytes\":" + std::to_string(e.size) +
+                         ",\"lastWriteTimeUtc\":\"" + JsonEscape(e.lastWrite) +
+                         "\",\"isDirectory\":" + (e.isDir ? "true" : "false") + "}";
+            }
         }
         Reply r;
-        r.body = "[" + items + "]";
+        r.body = "{\"total\":" + std::to_string(total) + ",\"page\":" + std::to_string(page) +
+                 ",\"pageSize\":" + std::to_string(pageSize) + ",\"items\":[" + items + "]}";
         return r;
     }
 
@@ -734,27 +928,68 @@ Reply Handle(const std::wstring& method, const std::wstring& path, const std::ws
         return r;
     }
 
-    // ---- download-zip（store 模式，不压缩；目录下全部文件）----
-    if (method == L"GET" && path == L"/api/file/download-zip") {
-        const std::wstring rel = QueryParam(query, L"path");
-        std::wstring abs;
-        if (!SafePath(rel, abs)) return JsonError(403, L"非法路径");
-        if (!usbcopy::path::DirectoryExists(abs)) return JsonError(404, L"目录不存在");
-        std::vector<std::pair<std::wstring, long long>> files;
-        CollectFiles(abs, L"", files);
+    // ---- download-zip（store 模式，不压缩）----
+    //  POST /api/file/download-zip  body: {"paths":["a.txt","dir/b.txt",...]}（旧 Web 面板用法）
+    //  GET  /api/file/download-zip?path=<目录>  兼容旧版：打包目录下全部文件
+    if ((method == L"POST" || method == L"GET") && path == L"/api/file/download-zip") {
+        constexpr size_t kMaxZipEntries = 200;   // MaxZipEntries 默认值（基线）
+        constexpr unsigned long long kMaxZipBytes = 1024ULL * 1024ULL * 1024ULL;
+        std::vector<std::pair<std::wstring, std::wstring>> targets;   // {相对路径（用于条目名）, 绝对路径}
+        if (method == L"POST") {
+            usbcopy::json::Value root;
+            if (!usbcopy::json::ParseUtf8(body, root, nullptr) || !root.IsObject())
+                return JsonError(400, L"请求体不是合法 JSON 对象");
+            const usbcopy::json::Value* paths = root.Find(L"paths");
+            if (paths == nullptr || !paths->IsArray())
+                return JsonError(400, L"paths 参数不能为空");
+            std::vector<std::wstring> seen;
+            for (size_t i = 0; i < paths->Size(); ++i) {
+                const usbcopy::json::Value& item = paths->At(i);
+                if (!item.IsString()) continue;
+                const std::wstring rel = NormalizeRel(item.AsString());
+                if (rel.empty()) continue;
+                if (std::find(seen.begin(), seen.end(), rel) != seen.end()) continue;
+                seen.push_back(rel);
+                if (seen.size() > kMaxZipEntries)
+                    return JsonError(400, L"一次最多打包 " + std::to_wstring(kMaxZipEntries) + L" 个文件");
+                std::wstring abs;
+                if (!SafePath(rel, abs)) continue;
+                if (usbcopy::path::FileExists(abs)) targets.emplace_back(rel, abs);
+            }
+            if (targets.empty()) return JsonError(400, L"没有可打包的文件");
+        } else {
+            const std::wstring rel = QueryParam(query, L"path");
+            std::wstring abs;
+            if (!SafePath(rel, abs)) return JsonError(403, L"非法路径");
+            if (!usbcopy::path::DirectoryExists(abs)) return JsonError(404, L"目录不存在");
+            std::vector<std::pair<std::wstring, long long>> files;
+            CollectFiles(abs, L"", files);
+            for (const auto& f : files) {
+                if (targets.size() >= kMaxZipEntries) break;
+                targets.emplace_back(f.first, usbcopy::path::Combine(abs, f.first));
+            }
+        }
         std::vector<ZipEntry> entries;
-        for (const auto& f : files) {
-            if (entries.size() >= 200) break;   // MaxZipEntries 默认 200（基线）
-            const std::wstring full = usbcopy::path::Combine(abs, f.first);
-            util::HandleGuard h(CreateFileW(usbcopy::path::ToExtended(full).c_str(), GENERIC_READ,
+        unsigned long long totalBytes = 0;
+        for (const auto& target : targets) {
+            if (entries.size() >= kMaxZipEntries) break;
+            util::HandleGuard h(CreateFileW(usbcopy::path::ToExtended(target.second).c_str(), GENERIC_READ,
                                             FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
             if (!h) continue;
-            std::string data(static_cast<size_t>(f.second), 0);
+            LARGE_INTEGER size{};
+            if (!GetFileSizeEx(h.get(), &size) || size.QuadPart < 0) continue;
+            totalBytes += static_cast<unsigned long long>(size.QuadPart);
+            if (totalBytes > kMaxZipBytes)
+                return JsonError(400, L"打包总大小超过上限（1 GB），请分批下载");
+            std::string data(static_cast<size_t>(size.QuadPart), 0);
             DWORD got = 0;
-            if (!data.empty()) ReadFile(h.get(), data.data(), static_cast<DWORD>(data.size()), &got, nullptr);
+            if (!data.empty() &&
+                !ReadFile(h.get(), data.data(), static_cast<DWORD>(data.size()), &got, nullptr)) {
+                continue;
+            }
             data.resize(got);
             ZipEntry e;
-            e.name = WideToUtf8(f.first);
+            e.name = WideToUtf8(MakeZipEntryName(target.first));
             e.crc = Crc32(reinterpret_cast<const unsigned char*>(data.data()), data.size());
             e.data = std::move(data);
             entries.push_back(std::move(e));
@@ -765,47 +1000,97 @@ Reply Handle(const std::wstring& method, const std::wstring& path, const std::ws
         return r;
     }
 
-    // ---- cleanup（清理过期分块：删除 root 下所有 _chunks 目录里的 *.part）----
+    // ---- cleanup（清理过期分块：删除 *._chunks 目录里超过 hoursOld 小时的 *.part）----
     if (method == L"POST" && path == L"/api/file/cleanup") {
+        const int hoursOld = _wtoi(QueryParam(query, L"hoursOld").c_str());
+        const int cleaned = CleanupStaleChunks(g_rootAbs, hoursOld);
         Reply r;
-        r.body = "{\"message\":\"ok\"}";
+        r.body = "{\"message\":\"清理完成\",\"cleanedChunks\":" + std::to_string(cleaned) + "}";
         return r;
     }
 
-    // ---- 回收站：列表 / 恢复 / 清空 ----
+    // ---- 回收站：列表 / 恢复 / 清空（形状对齐旧 .NET 服务端）----
     if (method == L"GET" && path == L"/api/file/trash") {
-        std::vector<std::pair<std::wstring, long long>> files;
+        struct TrashItem {
+            std::wstring trashRel;   // .trash/<原始相对路径>
+            std::wstring name;
+            long long size = 0;
+            std::wstring lastWrite;
+            unsigned long long ticks = 0;
+        };
+        std::vector<TrashItem> itemsList;
         const std::wstring trashRoot = usbcopy::path::Combine(g_rootAbs, L".trash");
-        if (usbcopy::path::DirectoryExists(trashRoot)) CollectFiles(trashRoot, L"", files);
+        auto walk = [&](auto&& self, const std::wstring& dirAbs, const std::wstring& relPrefix) -> void {
+            WIN32_FIND_DATAW data{};
+            HANDLE h = FindFirstFileExW(
+                usbcopy::path::ToExtended(usbcopy::path::Combine(dirAbs, L"*")).c_str(),
+                FindExInfoBasic, &data, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+            if (h == INVALID_HANDLE_VALUE) return;
+            do {
+                const std::wstring name = data.cFileName;
+                if (name == L"." || name == L"..") continue;
+                if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                    if ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+                        self(self, usbcopy::path::Combine(dirAbs, name),
+                             relPrefix.empty() ? name : (relPrefix + L"/" + name));
+                    }
+                    continue;
+                }
+                TrashItem item;
+                item.trashRel = L".trash/" + (relPrefix.empty() ? name : (relPrefix + L"/" + name));
+                item.name = name;
+                item.size = (static_cast<long long>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+                item.lastWrite = UtcFormatFromFileTime(data.ftLastWriteTime);
+                ULARGE_INTEGER ticks{};
+                ticks.LowPart = data.ftLastWriteTime.dwLowDateTime;
+                ticks.HighPart = data.ftLastWriteTime.dwHighDateTime;
+                item.ticks = ticks.QuadPart;
+                itemsList.push_back(std::move(item));
+            } while (FindNextFileW(h, &data));
+            FindClose(h);
+        };
+        if (usbcopy::path::DirectoryExists(trashRoot)) walk(walk, trashRoot, L"");
+        std::sort(itemsList.begin(), itemsList.end(),
+                  [](const TrashItem& a, const TrashItem& b) { return a.ticks > b.ticks; });
         std::string items;
-        size_t count = 0;
-        for (const auto& f : files) {
+        for (const auto& item : itemsList) {
             if (!items.empty()) items += ",";
-            const size_t slash = f.first.find_last_of(L'/');
-            const std::wstring name = (slash == std::wstring::npos) ? f.first : f.first.substr(slash + 1);
-            items += "{\"path\":\"" + JsonEscape(f.first) + "\",\"name\":\"" + JsonEscape(name) +
-                     "\",\"size\":" + std::to_string(f.second) + "}";
-            ++count;
+            items += "{\"path\":\"" + JsonEscape(item.trashRel) + "\",\"name\":\"" +
+                     JsonEscape(item.name) + "\",\"sizeBytes\":" + std::to_string(item.size) +
+                     ",\"lastWriteTimeUtc\":\"" + JsonEscape(item.lastWrite) + "\"}";
         }
         Reply r;
-        r.body = "{\"total\":" + std::to_string(count) + ",\"items\":[" + items + "]}";
+        r.body = "{\"total\":" + std::to_string(itemsList.size()) + ",\"items\":[" + items + "]}";
         return r;
     }
     if (method == L"POST" && path == L"/api/file/restore") {
-        const std::wstring rel = QueryParam(query, L"path");
-        std::wstring cleaned = rel;
-        for (auto& ch : cleaned) if (ch == L'/') ch = L'\\';
-        if (cleaned.empty() || cleaned.find(L"..") != std::wstring::npos || cleaned.find(L':') != std::wstring::npos)
+        std::wstring rel = QueryParam(query, L"path");
+        for (auto& ch : rel) {
+            if (ch == L'\\') ch = L'/';
+        }
+        while (!rel.empty() && rel.front() == L'/') rel.erase(rel.begin());
+        // 旧面板/旧服务端传 ".trash/<原相对路径>"；也兼容不带前缀（视为回收站内相对路径）
+        std::wstring inner = rel;
+        if (Lower(inner).rfind(L".trash/", 0) == 0) inner = inner.substr(7);
+        if (inner.empty() || inner.find(L"..") != std::wstring::npos ||
+            inner.find(L':') != std::wstring::npos) {
             return JsonError(400, L"非法路径");
-        const std::wstring from = usbcopy::path::Combine(g_rootAbs, L".trash\\" + cleaned);
-        const std::wstring to = usbcopy::path::Combine(g_rootAbs, cleaned);
+        }
+        std::wstring innerWin = inner;
+        for (auto& ch : innerWin) {
+            if (ch == L'/') ch = L'\\';
+        }
+        const std::wstring from = usbcopy::path::Combine(g_rootAbs, L".trash\\" + innerWin);
+        const std::wstring to = usbcopy::path::Combine(g_rootAbs, innerWin);
         if (!usbcopy::path::FileExists(from)) return JsonError(404, L"回收站中没有该文件");
         EnsureParent(to);
-        if (!MoveFileExW(usbcopy::path::ToExtended(from).c_str(), usbcopy::path::ToExtended(to).c_str(), MOVEFILE_REPLACE_EXISTING))
+        if (!MoveFileExW(usbcopy::path::ToExtended(from).c_str(), usbcopy::path::ToExtended(to).c_str(),
+                         MOVEFILE_REPLACE_EXISTING)) {
             return JsonError(500, L"恢复失败");
-        g_index.UpsertFromDisk(g_rootAbs, cleaned);
+        }
+        g_index.UpsertFromDisk(g_rootAbs, innerWin);
         Reply r;
-        r.body = "{\"message\":\"restored\"}";
+        r.body = "{\"message\":\"文件已恢复\",\"path\":\"" + JsonEscape(inner) + "\"}";
         return r;
     }
     if (method == L"POST" && path == L"/api/file/trash-clear") {
@@ -889,30 +1174,56 @@ void SendReply(HANDLE queue, HTTP_REQUEST_ID requestId, const Reply& reply, cons
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    unsigned short cliPort = 0;
+    bool hasPort = false;
+    std::wstring cliRoot;
+    bool hasRoot = false;
+    std::vector<std::wstring> cliTokens;
     for (int i = 1; i < argc; ++i) {
-        if (std::wstring(argv[i]) == L"--help") {
-            std::wprintf(L"UsbCopyServer [--port N] [--root DIR] [--token T]\n");
+        const std::wstring arg = argv[i];
+        if (arg == L"--help" || arg == L"-h") {
+            WriteConsoleLine(
+                L"UsbCopyServer [--port N] [--root DIR] [--token T]\n"
+                L"  配置文件：同目录 server.json（port / root / tokens），命令行与环境变量可覆盖\n"
+                L"  环境变量：USBCOPY_SERVER_PORT / USBCOPY_SERVER_ROOT / USBCOPY_SERVER_TOKENS\n"
+                L"  至少需要一个访问令牌（tokens / --token / 环境变量）；鉴权仅支持 Bearer Token\n");
             return 0;
         }
-        if (std::wstring(argv[i]) == L"--port" && i + 1 < argc) g_config.port = static_cast<unsigned short>(_wtoi(argv[++i]));
-        else if (std::wstring(argv[i]) == L"--root" && i + 1 < argc) g_config.root = argv[++i];
-        else if (std::wstring(argv[i]) == L"--token" && i + 1 < argc) g_config.tokens.push_back(argv[++i]);
+        if (arg == L"--port" && i + 1 < argc) {
+            cliPort = static_cast<unsigned short>(_wtoi(argv[++i]));
+            hasPort = true;
+        } else if (arg == L"--root" && i + 1 < argc) {
+            cliRoot = argv[++i];
+            hasRoot = true;
+        } else if (arg == L"--token" && i + 1 < argc) {
+            const std::wstring token = argv[++i];
+            if (!token.empty()) cliTokens.push_back(token);
+        }
     }
-    // 先读配置再应用命令行覆盖（简化：命令行已写入的字段保留）
-    const unsigned short cliPort = g_config.port;
-    const std::wstring cliRoot = g_config.root;
-    const auto cliTokens = g_config.tokens;
     g_config = Config{};
     LoadConfig();
-    if (cliPort != 5088) g_config.port = cliPort;
-    if (!cliRoot.empty() && cliRoot != L"Storage") g_config.root = cliRoot;
-    for (const auto& t : cliTokens) g_config.tokens.push_back(t);
+    if (hasPort) g_config.port = cliPort;
+    if (hasRoot) g_config.root = cliRoot;
+    for (const auto& token : cliTokens) g_config.tokens.push_back(token);
     g_rootAbs = g_config.root;
     if (!(g_rootAbs.size() >= 2 && g_rootAbs[1] == L':')) {
         g_rootAbs = usbcopy::path::Combine(usbcopy::path::ExeDirectory(), g_rootAbs);
     }
     usbcopy::settings::EnsureDirectory(g_rootAbs);
     g_auditPath = usbcopy::path::Combine(g_rootAbs, L"audit.log");
+
+    if (g_config.tokens.empty()) {
+        LogLine(L"错误：未配置访问令牌。请在 server.json 的 tokens 数组里填一个随机令牌，"
+                L"或用 --token / 环境变量 USBCOPY_SERVER_TOKENS 指定。");
+        return 2;
+    }
+    for (const auto& token : g_config.tokens) {
+        if (token == L"change-me") {
+            LogLine(L"提示：当前使用示例令牌 change-me，正式使用请改成随机长串。");
+        }
+    }
+    LogLine(L"配置：端口 " + std::to_wstring(g_config.port) + L"，根目录 " + g_rootAbs +
+            L"，令牌数 " + std::to_wstring(g_config.tokens.size()));
 
     // 文件索引：打开后在后台线程全量重建；重建完成前 Ready()==false → 搜索/统计回退实时扫描
     const std::wstring dbPath = usbcopy::path::Combine(g_rootAbs, L"fileindex.db");
@@ -929,13 +1240,17 @@ int wmain(int argc, wchar_t** argv) {
     HTTPAPI_VERSION version = HTTPAPI_VERSION_2;
     ULONG result = HttpInitialize(version, HTTP_INITIALIZE_SERVER, nullptr);
     if (result != NO_ERROR) {
-        std::wprintf(L"HttpInitialize 失败：%lu\n", result);
+        wchar_t message[96]{};
+        swprintf_s(message, L"HttpInitialize 失败：%lu", result);
+        WriteConsoleLine(std::wstring(message) + L"\n");
         return 2;
     }
     HANDLE queue = nullptr;
     result = HttpCreateHttpHandle(&queue, 0);
     if (result != NO_ERROR) {
-        std::wprintf(L"HttpCreateHttpHandle 失败：%lu\n", result);
+        wchar_t message[96]{};
+        swprintf_s(message, L"HttpCreateHttpHandle 失败：%lu", result);
+        WriteConsoleLine(std::wstring(message) + L"\n");
         HttpTerminate(HTTP_INITIALIZE_SERVER, nullptr);
         return 2;
     }
@@ -949,12 +1264,15 @@ int wmain(int argc, wchar_t** argv) {
         result = HttpAddUrl(queue, prefix, nullptr);
     }
     if (result != NO_ERROR) {
-        std::wprintf(L"HttpAddUrl 失败：%lu（端口可能被占用或需要管理员）\n", result);
+        wchar_t message[128]{};
+        swprintf_s(message, L"HttpAddUrl 失败：%lu（端口可能被占用或需要管理员）", result);
+        WriteConsoleLine(std::wstring(message) + L"\n");
         HttpCloseRequestQueue(queue);
         HttpTerminate(HTTP_INITIALIZE_SERVER, nullptr);
         return 3;
     }
     LogLine(L"UsbCopyServer 监听 " + std::wstring(prefix) + L" 根目录 " + g_rootAbs);
+    LogLine(L"Web 管理面板：http://localhost:" + std::to_wstring(g_config.port) + L"/");
 
     std::vector<char> buffer(16 * 1024 * 1024);
     std::vector<wchar_t> queryBuffer(8192);

@@ -6,9 +6,8 @@
 //  只做三件事：拼 URL、加认证头、发请求/收响应。
 //  协议细节（哪些端点、什么方法、路径语义）在 remote_upload，不在这一层。
 //
-//  认证（1:1 复刻 NetworkHelper.GetClient）：
-//    · ApiToken 非空 → `Authorization: Bearer <token>`
-//    · 否则 Password 非空 → `Authorization: Basic base64("usercopy:<password>")`
+//  认证：仅 Bearer Token（`Authorization: Bearer <token>`，ApiToken 非空时携带）。
+//  v1.8.0 起移除 Basic 密码认证（服务端同步移除）。
 //  证书：`validateCertificate=false` 时忽略证书错误（对应 C# 的
 //        HttpClientHandler.ServerCertificateCustomValidationCallback = ... Always）
 // ============================================================================
@@ -21,7 +20,6 @@ struct Config {
     std::wstring baseUrl;                    // http(s)://host[:port][/prefix]（不含 /api）
     std::wstring apiBasePath = L"/api/file"; // 与 C# ServerConfig.ApiBasePath 默认值一致
     std::wstring apiToken;                   // 明文（由调用方从设置解密）
-    std::wstring password;
     bool validateCertificate = true;
     int timeoutSeconds = 30;
 };

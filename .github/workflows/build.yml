@@ -181,9 +181,10 @@ jobs:
       uses: softprops/action-gh-release@v3
       with:
         tag_name: v${{ env.CPP_VERSION }}
-        name: v${{ env.CPP_VERSION }} — C++/Win32 重构版
+        name: v${{ env.CPP_VERSION }} — C++/Win32 重构版（测试版）
         body_path: .github/release-notes/v${{ env.CPP_VERSION }}.md
         files: dist/UsbCopy-cpp-${{ env.CPP_VERSION }}.zip
         draft: false
-        prerelease: false
-        make_latest: 'true'
+        # 目前只发布测试版（预发布）：等缺陷收敛后再改回正式版
+        prerelease: true
+        make_latest: 'false'
