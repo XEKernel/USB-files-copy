@@ -475,7 +475,8 @@ Reply Handle(const std::wstring& method, const std::wstring& path, const std::ws
     return JsonError(404, L"接口不存在");
 }
 
-void SendReply(HANDLE queue, HTTP_REQUEST_ID requestId, const Reply& reply, const std::wstring& filePath) {
+void SendReply(HANDLE queue, HTTP_REQUEST_ID requestId, const Reply& reply, const std::wstring& filePath,
+               bool headOnly) {
     std::string body = reply.body;
     HTTP_RESPONSE resp{};
     resp.StatusCode = reply.status;
@@ -510,9 +511,14 @@ void SendReply(HANDLE queue, HTTP_REQUEST_ID requestId, const Reply& reply, cons
         chunk.FromMemory.pBuffer = body.empty() ? nullptr : body.data();
         chunk.FromMemory.BufferLength = static_cast<ULONG>(body.size());
     }
-    resp.EntityChunkCount = 1;
-    resp.pEntityChunks = &chunk;
-    HttpSendHttpResponse(queue, requestId, 0, &resp, nullptr, nullptr, nullptr, nullptr);
+    if (headOnly) {
+        resp.EntityChunkCount = 0;   // HEAD 不带实体（否则客户端会把 body 当响应体读出错）
+        resp.pEntityChunks = nullptr;
+    } else {
+        resp.EntityChunkCount = 1;
+        resp.pEntityChunks = &chunk;
+    }
+    HttpSendHttpResponse(queue, requestId, 0, &resp, nullptr, nullptr, nullptr, 0, nullptr, nullptr);
 }
 
 } // namespace
@@ -555,9 +561,15 @@ int wmain(int argc, wchar_t** argv) {
         HttpTerminate(HTTP_INITIALIZE_SERVER, nullptr);
         return 2;
     }
+    // 先试通配前缀 `+:port`（Host 写 127.0.0.1 / 机器名都能进，HTTP.sys 按 Host 严格匹配）；
+    // 需要管理员或 urlacl。失败再退回 localhost（只接受 Host: localhost）。
     wchar_t prefix[64];
-    swprintf_s(prefix, L"http://localhost:%u/", g_config.port);
+    swprintf_s(prefix, L"http://+:%u/", g_config.port);
     result = HttpAddUrl(queue, prefix, nullptr);
+    if (result != NO_ERROR) {
+        swprintf_s(prefix, L"http://localhost:%u/", g_config.port);
+        result = HttpAddUrl(queue, prefix, nullptr);
+    }
     if (result != NO_ERROR) {
         std::wprintf(L"HttpAddUrl 失败：%lu（端口可能被占用或需要管理员）\n", result);
         HttpCloseRequestQueue(queue);
@@ -582,13 +594,15 @@ int wmain(int argc, wchar_t** argv) {
         if (result != NO_ERROR) continue;
 
         auto* req = reinterpret_cast<PHTTP_REQUEST>(buffer.data());
-        std::wstring url(req->CookedUrl.pAbsPath, req->CookedUrl.AbsPathLength / sizeof(wchar_t));
-        // 去掉查询串
-        std::wstring path = url;
+        std::wstring path(req->CookedUrl.pAbsPath, req->CookedUrl.AbsPathLength / sizeof(wchar_t));
         std::wstring query;
+        if (req->CookedUrl.pQueryString != nullptr && req->CookedUrl.QueryStringLength > sizeof(wchar_t)) {
+            query.assign(req->CookedUrl.pQueryString + 1,
+                         (req->CookedUrl.QueryStringLength - sizeof(wchar_t)) / sizeof(wchar_t));
+        }
         const size_t q = path.find(L'?');
         if (q != std::wstring::npos) {
-            query = path.substr(q + 1);
+            if (query.empty()) query = path.substr(q + 1);
             path = path.substr(0, q);
         }
         std::string body;
@@ -617,6 +631,6 @@ int wmain(int argc, wchar_t** argv) {
         }
         std::wstring downloadFile;
         const Reply reply = Handle(method, path, query, auth, body, downloadFile);
-        SendReply(queue, req->RequestId, reply, downloadFile);
+        SendReply(queue, req->RequestId, reply, downloadFile, method == L"HEAD");
     }
 }

@@ -77,7 +77,8 @@ if ($Server) {
     $name = 'UsbCopyServer'
     $subsystem = 'CONSOLE'
     $sources = $commonSources + @('src\server\main.cpp')
-    $libs = @('kernel32.lib', 'user32.lib', 'advapi32.lib', 'crypt32.lib', 'httpapi.lib')
+    $libs = @('kernel32.lib', 'user32.lib', 'gdi32.lib', 'shell32.lib', 'advapi32.lib',
+              'crypt32.lib', 'httpapi.lib')
 } elseif ($Tests) {
     $name = 'm1_tests'
     $subsystem = 'CONSOLE'

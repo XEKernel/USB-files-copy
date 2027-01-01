@@ -223,13 +223,8 @@ Response Client::Send(const wchar_t* verb, const std::wstring& url, const void* 
                                  WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
     }
 
-    if (size > 0) {
-        wchar_t contentLength[32]{};
-        swprintf_s(contentLength, L"Content-Length: %zu\r\n", size);
-        WinHttpAddRequestHeaders(request, contentLength,
-                                 static_cast<DWORD>(wcslen(contentLength)),
-                                 WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
-    }
+    // 注意：不要手动加 Content-Length —— WinHttpSendRequest 的 dwTotalLength 会自动带上，
+    // 重复头会让 HTTP.sys 直接回 400 Bad Request（.NET Kestrel 容忍重复头，所以 M4 时没暴露）
 
     const BOOL sent = WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                                          size > 0 ? const_cast<void*>(data) : WINHTTP_NO_REQUEST_DATA,
