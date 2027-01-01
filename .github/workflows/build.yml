@@ -2,7 +2,7 @@ name: Build and Release
 
 on:
   push:
-    branches: [main]
+    branches: [main, cpp-rewrite]
     paths-ignore:
       # 文档修改不触发
       - '**.md'
@@ -13,6 +13,8 @@ on:
 
 jobs:
   build:
+    # C#/.NET 发布任务只在 main 上跑；cpp-rewrite 分支只跑下面的 cpp job
+    if: github.ref_name == 'main'
     runs-on: windows-latest
     permissions:
       contents: write
@@ -167,6 +169,8 @@ jobs:
 
     - name: 配置 MSVC 环境
       uses: ilammy/msvc-dev-cmd@v1
+      with:
+        arch: x64
 
     - name: 构建（完整版 / 单机版 / 服务端 / 测试）
       shell: pwsh
