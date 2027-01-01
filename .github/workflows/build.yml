@@ -2,7 +2,7 @@ name: Build and Release
 
 on:
   push:
-    branches: [main]
+    branches: [main, cpp-rewrite]
     paths-ignore:
       # 文档修改不触发
       - '**.md'
@@ -13,6 +13,8 @@ on:
 
 jobs:
   build:
+    # C#/.NET 发布任务只在 main 上跑；cpp-rewrite 分支只跑下面的 cpp job
+    if: github.ref_name == 'main'
     runs-on: windows-latest
     permissions:
       contents: write
@@ -157,3 +159,43 @@ jobs:
         draft: false
         prerelease: false
         files: USB-Files-Copy-v${{ steps.version.outputs.ver }}.zip
+
+  # ==================== C++/Win32 重构版（三产物：客户端/单机版/服务端） ====================
+  cpp:
+    runs-on: windows-latest
+    steps:
+    - name: 检出代码
+      uses: actions/checkout@v4
+
+    - name: 配置 MSVC 环境
+      uses: ilammy/msvc-dev-cmd@v1
+      with:
+        arch: x64
+
+    - name: 构建（完整版 / 单机版 / 服务端 / 测试）
+      shell: pwsh
+      run: |
+        .\build.ps1
+        .\build.ps1 -Lite
+        .\build.ps1 -Server
+        .\build.ps1 -Tests
+        .\build.ps1 -Tests -Lite
+
+    - name: 运行 C++ 单元测试
+      shell: pwsh
+      run: |
+        & .\out\bin\release-tests\m1_tests.exe
+        if ($LASTEXITCODE -ne 0) { throw "m1_tests (full) failed" }
+        & .\out\bin\release-tests-lite\m1_tests.exe
+        if ($LASTEXITCODE -ne 0) { throw "m1_tests (lite) failed" }
+
+    - name: 打包三产物
+      shell: pwsh
+      run: |
+        .\tools\package_cpp.ps1
+
+    - name: 上传 C++ 打包产物
+      uses: actions/upload-artifact@v4
+      with:
+        name: UsbCopy-cpp-1.8.0
+        path: dist/UsbCopy-cpp-1.8.0.zip

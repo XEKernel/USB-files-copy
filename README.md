@@ -58,9 +58,20 @@ U盘文件自动备份工具，支持本地存储和远程服务器双模式，�
 │   ├── appsettings.json            # 本地配置（含令牌，已被 .gitignore 排除）
 │   └── appsettings.Example.json    # 配置模板（提交到仓库，含占位值）
 │
-├── U盘文件复制.sln                 # 解决方案文件
+├── src/                            # C++/Win32 重构版（客户端 / 单机版 / 服务端，见 src/README.md）
+│   ├── common/                     # 共享：设置/路径/JSON/日志/过滤/目录命名/复制回调/HTTP
+│   ├── client/app/                 # UsbCopy.exe（完整版）与 UsbCopyLite.exe（单机版）
+│   ├── server/                     # UsbCopyServer.exe（HTTP.sys；fileindex.db SQLite 索引复用系统 winsqlite3.dll）
+│   └── tests/                      # m1_tests.exe（验收单测）
+│
+├── U盘文件复制.sln                 # 解决方案文件（C# 版）
 └── README.md
 ```
+
+> C++ 重构版的构建、验证与设计说明都在 **[`src/README.md`](src/README.md)**。
+> 服务端文件索引（`<root>\fileindex.db`，SQLite）使用 Windows 10+ 自带的 `winsqlite3.dll`，
+> 不随包分发第三方文件；服务端其余行为与旧 .NET 服务端协议对齐（`search` 响应为
+> `{total,page,pageSize,items}`，`stats` 同时保留新旧字段）。
 
 ## 核心功能
 
